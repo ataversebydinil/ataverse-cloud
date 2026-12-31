@@ -1,0 +1,230 @@
+namespace ataverse_cloud
+
+test "Google remote approval workflow enforces fail-closed MCP access, expiration, and account revocation" {
+    let state = new_cloud_gateway_state("cf-edge-karma-01", 4)
+
+    // Unverified Google email is rejected fail-closed
+    let unverified = handle_submit_auth_route(
+        mut state,
+        "req-unverified",
+        "google-sub-1",
+        "user@example.com",
+        false,
+        "blood-remote-1",
+        ApprovalTarget.CloudflareApp,
+        "atax:mcp:execute",
+        ["blood", "javascript"],
+        1000,
+    )
+    assert unverified.status_code == 403
+
+    // Valid Google account submits approval request to Cloudflare App
+    let submitted = handle_submit_auth_route(
+        mut state,
+        "req-1",
+        "google-sub-1",
+        "dinil@example.com",
+        true,
+        "blood-remote-1",
+        ApprovalTarget.CloudflareApp,
+        "atax:mcp:execute",
+        ["blood", "javascript", "python"],
+        1000,
+    )
+    assert submitted.status_code == 201
+    assert pending_approval_count(state.auth.clone()) == 1
+
+    // Duplicate pending request is rejected
+    let dup = handle_submit_auth_route(
+        mut state,
+        "req-dup",
+        "google-sub-1",
+        "dinil@example.com",
+        true,
+        "blood-remote-1",
+        ApprovalTarget.AtaxMain,
+        "atax:mcp:execute",
+        ["blood"],
+        1050,
+    )
+    assert dup.status_code == 409
+
+    // Pending remote cannot access ATAX MCP before operator approval
+    let pre_auth = handle_mcp_authorize_route(mut state, "google-sub-1", "blood-remote-1", "grant-1", 1100)
+    assert pre_auth.status_code == 403
+
+    // Operator approves request -> mints time-bounded grant
+    let approved = handle_approve_auth_route(mut state, "req-1", "operator-dinil", "grant-1", 5000, 1200)
+    assert approved.status_code == 200
+    assert pending_approval_count(state.auth.clone()) == 0
+    assert approved_remote_count(state.auth.clone(), 1300) == 1
+
+    // Authorized within grant window
+    let ok = handle_mcp_authorize_route(mut state, "google-sub-1", "blood-remote-1", "grant-1", 2000)
+    assert ok.status_code == 200
+
+    // Wrong grant fails closed with 401
+    let bad_grant = handle_mcp_authorize_route(mut state, "google-sub-1", "blood-remote-1", "grant-wrong", 2000)
+    assert bad_grant.status_code == 401
+
+    // Expired grant fails closed with 401
+    let expired = handle_mcp_authorize_route(mut state, "google-sub-1", "blood-remote-1", "grant-1", 5000)
+    assert expired.status_code == 401
+
+    // Account-wide revocation immediately blocks MCP access
+    let revoked_count = revoke_google_account(mut state.auth, "google-sub-1", "operator-dinil", 2500)
+    assert revoked_count == 1
+    let post_revoke = handle_mcp_authorize_route(mut state, "google-sub-1", "blood-remote-1", "grant-1", 2600)
+    assert post_revoke.status_code == 403
+}
+
+test "Cloudflare Karma gateway enforces auth, language capability matching, atomic capacity, and receipts" {
+    let state = new_cloud_gateway_state("cf-edge-karma-01", 2)
+
+    // Unapproved remote cannot register a Karma server or execute script chunks
+    let reg_denied = handle_karma_register_route(
+        mut state,
+        "google-sub-2",
+        "blood-remote-2",
+        "grant-2",
+        "site-daytona-js-1",
+        "daytona",
+        ["javascript", "python"],
+        4,
+        1000,
+    )
+    assert reg_denied.status_code == 403
+
+    let exec_denied = handle_karma_execute_route(
+        mut state,
+        "google-sub-2",
+        "blood-remote-2",
+        "grant-2",
+        "wf-1",
+        "chunk-1",
+        "javascript",
+        "1 + 1",
+        1000,
+    )
+    assert exec_denied.status_code == 403
+
+    // Submit and approve remote
+    let sub = handle_submit_auth_route(
+        mut state,
+        "req-2",
+        "google-sub-2",
+        "builder@example.com",
+        true,
+        "blood-remote-2",
+        ApprovalTarget.AtaxMain,
+        "atax:mcp:execute",
+        ["python", "javascript"],
+        1000,
+    )
+    assert sub.status_code == 201
+    let appr = handle_approve_auth_route(mut state, "req-2", "operator-dinil", "grant-2", 9000, 1100)
+    assert appr.status_code == 200
+
+    // Register remote Python/JS Karma server
+    let reg_ok = handle_karma_register_route(
+        mut state,
+        "google-sub-2",
+        "blood-remote-2",
+        "grant-2",
+        "site-gh-python-1",
+        "github_actions",
+        ["python"],
+        3,
+        1200,
+    )
+    assert reg_ok.status_code == 200
+
+    // Language-capable site routing selects cloud for javascript/blood/wasm and remote for python
+    assert select_language_capable_site(state.karma.clone(), "javascript") == "cf-edge-karma-01"
+    assert select_language_capable_site(state.karma.clone(), "python") == "site-gh-python-1"
+    assert select_language_capable_site(state.karma.clone(), "cobol") == ""
+
+    // Execute supported JavaScript chunk on Cloudflare Karma site -> 200 + durable receipt
+    let exec_ok = handle_karma_execute_route(
+        mut state,
+        "google-sub-2",
+        "blood-remote-2",
+        "grant-2",
+        "wf-1",
+        "chunk-js-1",
+        "javascript",
+        "const x = 40 + 2; x;",
+        1300,
+    )
+    assert exec_ok.status_code == 200
+    assert state.karma.cloud_active_slots == 0
+
+    // Unsupported language on cloud site fails closed with 400
+    let exec_unsupported = handle_karma_execute_route(
+        mut state,
+        "google-sub-2",
+        "blood-remote-2",
+        "grant-2",
+        "wf-1",
+        "chunk-py-1",
+        "python",
+        "print(42)",
+        1350,
+    )
+    assert exec_unsupported.status_code == 400
+
+    // Saturate cloud capacity -> 429 Capacity Exhausted
+    assert acquire_cloud_slot(mut state.karma)
+    assert acquire_cloud_slot(mut state.karma)
+    assert !acquire_cloud_slot(mut state.karma)
+    let exec_full = handle_karma_execute_route(
+        mut state,
+        "google-sub-2",
+        "blood-remote-2",
+        "grant-2",
+        "wf-1",
+        "chunk-js-2",
+        "javascript",
+        "2 + 2",
+        1400,
+    )
+    assert exec_full.status_code == 429
+    assert release_cloud_slot(mut state.karma)
+    assert release_cloud_slot(mut state.karma)
+
+    // Health, capabilities, deny, revoke, and 404 routes
+    let health = handle_health_route(state.clone(), 1500)
+    assert health.status_code == 200
+    let caps = handle_karma_capabilities_route(state.clone())
+    assert caps.status_code == 200
+    let missing = handle_not_found_route("/v1/unknown")
+    assert missing.status_code == 404
+
+    let rev = handle_revoke_auth_route(mut state, "req-2", "operator-dinil", 1600)
+    assert rev.status_code == 200
+    let deny_missing = handle_deny_auth_route(mut state, "req-does-not-exist", "operator-dinil", 1650)
+    assert deny_missing.status_code == 404
+}
+
+test "property: atomic cloud slot admission never exceeds max_concurrency or underflows" (seed: u64, mut random: std.Tape) {
+    let max_cap = random.pick(8) + 1
+    let gw = new_cloudflare_karma_gateway("cf-prop-site", max_cap)
+    let step: u64 = 0
+    while step < 25 {
+        let action = random.pick(2)
+        if action == 0 {
+            let acquired = acquire_cloud_slot(mut gw)
+            assert gw.cloud_active_slots <= gw.cloud_max_concurrency
+            if !acquired {
+                assert gw.cloud_active_slots == gw.cloud_max_concurrency
+            }
+        } else {
+            let released = release_cloud_slot(mut gw)
+            assert gw.cloud_active_slots <= gw.cloud_max_concurrency
+            if !released {
+                assert gw.cloud_active_slots == 0
+            }
+        }
+        step = step + 1
+    }
+}
