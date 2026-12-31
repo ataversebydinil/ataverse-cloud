@@ -1,0 +1,331 @@
+namespace ataverse_cloud
+
+// ATAX Main & Cloudflare App Google Account Remote Approval Gateway (`atax.google.remote.mcp.auth.v1`).
+// Fail-closed control plane: Blood ATAX Remotes authenticate via Google Account,
+// submit an approval request to ATAX Main or the Cloudflare App, and only unlock
+// ATAX MCP server access after explicit operator approval mints a time-bounded grant.
+
+@derive(Copy, Eq)
+pub enum ApprovalTarget {
+    AtaxMain,
+    CloudflareApp,
+}
+
+@derive(Copy, Eq)
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Revoked,
+}
+
+@derive(Copy, Eq)
+pub enum AuthDecisionKind {
+    Accepted,
+    RejectedUnverifiedEmail,
+    RejectedInvalidIdentity,
+    RejectedDuplicatePending,
+    RejectedNotFound,
+    RejectedInvalidState,
+    Authorized,
+    DeniedNotApproved,
+    DeniedExpired,
+    DeniedRevoked,
+    DeniedGrantMismatch,
+}
+
+pub struct GoogleRemoteApprovalRecord {
+    pub request_id: str,
+    pub google_sub: str,
+    pub email: str,
+    pub email_verified: bool,
+    pub remote_id: str,
+    pub approval_target: ApprovalTarget,
+    pub requested_scope: str,
+    pub advertised_languages: Vec<str>,
+    pub status: ApprovalStatus,
+    pub decided_by: str,
+    pub decided_at_ms: u64,
+    pub grant_id: str,
+    pub expires_at_ms: u64,
+}
+
+pub struct CloudAuthAuditEvent {
+    pub seq: u64,
+    pub event_kind: str,
+    pub request_id: str,
+    pub google_sub: str,
+    pub remote_id: str,
+    pub at_ms: u64,
+    pub detail: str,
+}
+
+pub struct GoogleRemoteApprovalGateway {
+    pub contract_version: str,
+    pub records: Vec<GoogleRemoteApprovalRecord>,
+    pub audit_log: Vec<CloudAuthAuditEvent>,
+    pub next_seq: u64,
+}
+
+pub fn new_google_approval_gateway() -> GoogleRemoteApprovalGateway {
+    GoogleRemoteApprovalGateway {
+        contract_version: "atax.google.remote.mcp.auth.v1",
+        records: [],
+        audit_log: [],
+        next_seq: 1,
+    }
+}
+
+fn push_audit(
+    mut gw: GoogleRemoteApprovalGateway,
+    event_kind: str,
+    request_id: str,
+    google_sub: str,
+    remote_id: str,
+    at_ms: u64,
+    detail: str,
+) {
+    let seq = gw.next_seq
+    gw.next_seq = gw.next_seq + 1
+    gw.audit_log.push(CloudAuthAuditEvent {
+        seq: seq,
+        event_kind: event_kind.clone(),
+        request_id: request_id.clone(),
+        google_sub: google_sub.clone(),
+        remote_id: remote_id.clone(),
+        at_ms: at_ms,
+        detail: detail.clone(),
+    })
+}
+
+pub fn submit_remote_approval_request(
+    mut gw: GoogleRemoteApprovalGateway,
+    request_id: str,
+    google_sub: str,
+    email: str,
+    email_verified: bool,
+    remote_id: str,
+    target: ApprovalTarget,
+    requested_scope: str,
+    advertised_languages: Vec<str>,
+    now_ms: u64,
+) -> AuthDecisionKind {
+    if !email_verified {
+        push_audit(mut gw, "request.rejected", request_id, google_sub, remote_id, now_ms, "unverified_google_email")
+        return AuthDecisionKind.RejectedUnverifiedEmail
+    }
+    if request_id.len() == 0 || google_sub.len() == 0 || email.len() == 0 || remote_id.len() == 0 {
+        push_audit(mut gw, "request.rejected", request_id, google_sub, remote_id, now_ms, "missing_identity_fields")
+        return AuthDecisionKind.RejectedInvalidIdentity
+    }
+
+    let i: u64 = 0
+    while i < gw.records.len() {
+        let existing = gw.records[i]
+        if existing.google_sub == google_sub && existing.remote_id == remote_id && existing.status == ApprovalStatus.Pending {
+            push_audit(mut gw, "request.duplicate", request_id, google_sub, remote_id, now_ms, "duplicate_pending_request")
+            return AuthDecisionKind.RejectedDuplicatePending
+        }
+        i = i + 1
+    }
+
+    gw.records.push(GoogleRemoteApprovalRecord {
+        request_id: request_id.clone(),
+        google_sub: google_sub.clone(),
+        email: email.clone(),
+        email_verified: true,
+        remote_id: remote_id.clone(),
+        approval_target: target,
+        requested_scope: requested_scope.clone(),
+        advertised_languages: advertised_languages.clone(),
+        status: ApprovalStatus.Pending,
+        decided_by: "",
+        decided_at_ms: 0,
+        grant_id: "",
+        expires_at_ms: 0,
+    })
+    push_audit(mut gw, "request.submitted", request_id, google_sub, remote_id, now_ms, "queued_for_operator_approval")
+    AuthDecisionKind.Accepted
+}
+
+pub fn approve_remote_request(
+    mut gw: GoogleRemoteApprovalGateway,
+    request_id: str,
+    operator_id: str,
+    grant_id: str,
+    expires_at_ms: u64,
+    now_ms: u64,
+) -> AuthDecisionKind {
+    if operator_id.len() == 0 || grant_id.len() == 0 || expires_at_ms <= now_ms {
+        return AuthDecisionKind.RejectedInvalidIdentity
+    }
+    let i: u64 = 0
+    while i < gw.records.len() {
+        if gw.records[i].request_id == request_id {
+            let rec = gw.records[i].clone()
+            if rec.status != ApprovalStatus.Pending || !rec.email_verified {
+                return AuthDecisionKind.RejectedInvalidState
+            }
+            rec.status = ApprovalStatus.Approved
+            rec.decided_by = operator_id.clone()
+            rec.decided_at_ms = now_ms
+            rec.grant_id = grant_id.clone()
+            rec.expires_at_ms = expires_at_ms
+            let sub = rec.google_sub.clone()
+            let rid = rec.remote_id.clone()
+            gw.records[i] = rec
+            push_audit(mut gw, "request.approved", request_id, sub, rid, now_ms, "mcp_grant_issued")
+            return AuthDecisionKind.Accepted
+        }
+        i = i + 1
+    }
+    AuthDecisionKind.RejectedNotFound
+}
+
+pub fn deny_remote_request(
+    mut gw: GoogleRemoteApprovalGateway,
+    request_id: str,
+    operator_id: str,
+    now_ms: u64,
+) -> AuthDecisionKind {
+    let i: u64 = 0
+    while i < gw.records.len() {
+        if gw.records[i].request_id == request_id {
+            let rec = gw.records[i].clone()
+            if rec.status != ApprovalStatus.Pending {
+                return AuthDecisionKind.RejectedInvalidState
+            }
+            rec.status = ApprovalStatus.Denied
+            rec.decided_by = operator_id.clone()
+            rec.decided_at_ms = now_ms
+            rec.grant_id = ""
+            rec.expires_at_ms = 0
+            let sub = rec.google_sub.clone()
+            let rid = rec.remote_id.clone()
+            gw.records[i] = rec
+            push_audit(mut gw, "request.denied", request_id, sub, rid, now_ms, "operator_denied")
+            return AuthDecisionKind.Accepted
+        }
+        i = i + 1
+    }
+    AuthDecisionKind.RejectedNotFound
+}
+
+pub fn revoke_remote_grant(
+    mut gw: GoogleRemoteApprovalGateway,
+    request_id: str,
+    operator_id: str,
+    now_ms: u64,
+) -> AuthDecisionKind {
+    let i: u64 = 0
+    while i < gw.records.len() {
+        if gw.records[i].request_id == request_id {
+            let rec = gw.records[i].clone()
+            rec.status = ApprovalStatus.Revoked
+            rec.decided_by = operator_id.clone()
+            rec.decided_at_ms = now_ms
+            rec.grant_id = ""
+            rec.expires_at_ms = 0
+            let sub = rec.google_sub.clone()
+            let rid = rec.remote_id.clone()
+            gw.records[i] = rec
+            push_audit(mut gw, "grant.revoked", request_id, sub, rid, now_ms, "operator_revoked")
+            return AuthDecisionKind.Accepted
+        }
+        i = i + 1
+    }
+    AuthDecisionKind.RejectedNotFound
+}
+
+pub fn revoke_google_account(
+    mut gw: GoogleRemoteApprovalGateway,
+    google_sub: str,
+    operator_id: str,
+    now_ms: u64,
+) -> u64 {
+    let revoked_count: u64 = 0
+    let i: u64 = 0
+    while i < gw.records.len() {
+        if gw.records[i].google_sub == google_sub && gw.records[i].status != ApprovalStatus.Revoked {
+            let rec = gw.records[i].clone()
+            rec.status = ApprovalStatus.Revoked
+            rec.decided_by = operator_id.clone()
+            rec.decided_at_ms = now_ms
+            rec.grant_id = ""
+            rec.expires_at_ms = 0
+            let req_id = rec.request_id.clone()
+            let rid = rec.remote_id.clone()
+            gw.records[i] = rec
+            push_audit(mut gw, "account.revoked", req_id, google_sub, rid, now_ms, "account_wide_revocation")
+            revoked_count = revoked_count + 1
+        }
+        i = i + 1
+    }
+    revoked_count
+}
+
+pub fn authorize_mcp_request(
+    mut gw: GoogleRemoteApprovalGateway,
+    google_sub: str,
+    remote_id: str,
+    grant_id: str,
+    now_ms: u64,
+) -> AuthDecisionKind {
+    if google_sub.len() == 0 || remote_id.len() == 0 || grant_id.len() == 0 {
+        push_audit(mut gw, "mcp.denied", "", google_sub, remote_id, now_ms, "missing_credentials")
+        return AuthDecisionKind.DeniedNotApproved
+    }
+
+    let i: u64 = 0
+    while i < gw.records.len() {
+        let rec = gw.records[i]
+        if rec.google_sub == google_sub && rec.remote_id == remote_id {
+            if rec.status == ApprovalStatus.Revoked {
+                push_audit(mut gw, "mcp.denied", rec.request_id, google_sub, remote_id, now_ms, "grant_revoked")
+                return AuthDecisionKind.DeniedRevoked
+            }
+            if rec.status != ApprovalStatus.Approved || !rec.email_verified {
+                push_audit(mut gw, "mcp.denied", rec.request_id, google_sub, remote_id, now_ms, "not_approved")
+                return AuthDecisionKind.DeniedNotApproved
+            }
+            if rec.grant_id != grant_id {
+                push_audit(mut gw, "mcp.denied", rec.request_id, google_sub, remote_id, now_ms, "grant_mismatch")
+                return AuthDecisionKind.DeniedGrantMismatch
+            }
+            if now_ms >= rec.expires_at_ms {
+                push_audit(mut gw, "mcp.denied", rec.request_id, google_sub, remote_id, now_ms, "grant_expired")
+                return AuthDecisionKind.DeniedExpired
+            }
+            return AuthDecisionKind.Authorized
+        }
+        i = i + 1
+    }
+
+    push_audit(mut gw, "mcp.denied", "", google_sub, remote_id, now_ms, "unknown_remote_or_account")
+    AuthDecisionKind.DeniedNotApproved
+}
+
+pub fn pending_approval_count(gw: GoogleRemoteApprovalGateway) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < gw.records.len() {
+        if gw.records[i].status == ApprovalStatus.Pending {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+pub fn approved_remote_count(gw: GoogleRemoteApprovalGateway, now_ms: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < gw.records.len() {
+        let r = gw.records[i]
+        if r.status == ApprovalStatus.Approved && r.email_verified && now_ms < r.expires_at_ms {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
