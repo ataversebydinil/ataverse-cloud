@@ -19,6 +19,7 @@ jobs:
           repository: ataversebydinil/ataverse-ui-react
           ref: main
           path: _ui_react
+          token: ${{ secrets.ATAVERSE_GH_TOKEN }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
