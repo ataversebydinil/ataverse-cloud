@@ -1,0 +1,11 @@
+name = "ataverse"
+main = "cloudflare/worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+ATAVERSE_SITE_ID = "cf-edge-karma-01"
+ATAVERSE_AUTH_CONTRACT = "atax.google.remote.mcp.auth.v1"
+ATAVERSE_KARMA_CONTRACT = "karma.server.v2"
+ATAVERSE_ORCHESTRATION_CONTRACT = "techne.klev.beta.karma.v1"
+ATAVERSE_MAX_CONCURRENCY = "16"
