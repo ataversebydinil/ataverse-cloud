@@ -1,0 +1,4 @@
+Package {
+    name: "ataverse_cloud"
+    version: "0.1.0"
+}
