@@ -3,6 +3,11 @@ main = "cloudflare/worker.mjs"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = ["/v1/*", "/api/*", "/auth/*", "/health", "/mcp", "/.well-known/*", "/oauth/consent"]
+
 [vars]
 ATAVERSE_SITE_ID = "cf-edge-karma-01"
 ATAVERSE_AUTH_CONTRACT = "atax.google.remote.mcp.auth.v1"
