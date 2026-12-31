@@ -1,0 +1,40 @@
+name: Blood Check, Lint & Native/VM Tests
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  blood-ci:
+    name: Blood v0.0.26 Check, Lint, Native & VM Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood v0.0.26
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/blood" --version
+
+      - name: Blood Check
+        run: blood check
+
+      - name: Blood Lint
+        run: blood lint
+
+      - name: Blood Native Tests (Clang)
+        run: blood test
+
+      - name: Blood VM Tests
+        run: blood test --engine vm
