@@ -1,4 +1,4 @@
-name: Deploy ATAVERSE to Cloudflare Workers
+name: Deploy ATAVERSE Cloud (Exact React UI + Blood Backend)
 
 on:
   push:
@@ -6,22 +6,38 @@ on:
       - main
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout ataverse-cloud
         uses: actions/checkout@v4
+
+      - name: Checkout ataverse-ui-react (exact ATAX TypeScript React UI)
+        uses: actions/checkout@v4
+        with:
+          repository: ataversebydinil/ataverse-ui-react
+          ref: main
+          path: _ui_react
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Deploy Worker with Wrangler
+      - name: Build exact TypeScript React UI into ./dist
+        run: |
+          set -euo pipefail
+          cd _ui_react
+          npm ci
+          npm run build
+          cd ..
+          rm -rf dist
+          cp -r _ui_react/dist ./dist
+          rm -rf _ui_react
+          ls -la dist
+
+      - name: Deploy Worker + Static React UI Assets to Cloudflare
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
