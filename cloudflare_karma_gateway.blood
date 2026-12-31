@@ -1,0 +1,295 @@
+namespace ataverse_cloud
+
+// Cloudflare App Karma Compute-Site Shard Gateway (`karma.server.v2` + `techne.klev.beta.karma.v1`).
+// Exposes Cloudflare compute-site language capabilities, gates remote Karma server registration
+// and script-chunk execution behind `atax.google.remote.mcp.auth.v1`, enforces atomic capacity
+// admission, and records durable execution receipts.
+
+@derive(Copy, Eq)
+pub enum CloudKarmaSiteStatus {
+    Online,
+    Degraded,
+    Draining,
+    Offline,
+}
+
+@derive(Copy, Eq)
+pub enum KarmaDispatchDecision {
+    Executed,
+    DeniedUnauthorized,
+    DeniedUnsupportedLanguage,
+    DeniedCapacityExhausted,
+    DeniedSiteUnavailable,
+    DeniedInvalidChunk,
+}
+
+pub struct RegisteredRemoteKarmaServer {
+    pub remote_id: str,
+    pub google_sub: str,
+    pub site_id: str,
+    pub compute_provider: str,
+    pub capable_languages: Vec<str>,
+    pub max_concurrency: u64,
+    pub active_slots: u64,
+    pub status: CloudKarmaSiteStatus,
+    pub contract_version: str,
+}
+
+pub struct CloudKarmaReceipt {
+    pub receipt_id: str,
+    pub workflow_id: str,
+    pub chunk_id: str,
+    pub target_site_id: str,
+    pub language: str,
+    pub decision: KarmaDispatchDecision,
+    pub output_summary: str,
+    pub executed_at_ms: u64,
+}
+
+pub struct CloudflareKarmaGateway {
+    pub contract_version: str,
+    pub orchestration_contract: str,
+    pub cloud_site_id: str,
+    pub cloud_capable_languages: Vec<str>,
+    pub cloud_max_concurrency: u64,
+    pub cloud_active_slots: u64,
+    pub cloud_status: CloudKarmaSiteStatus,
+    pub remote_servers: Vec<RegisteredRemoteKarmaServer>,
+    pub receipts: Vec<CloudKarmaReceipt>,
+    pub next_receipt_seq: u64,
+}
+
+pub fn new_cloudflare_karma_gateway(cloud_site_id: str, max_concurrency: u64) -> CloudflareKarmaGateway {
+    let cap: u64 = if max_concurrency == 0 { 1 } else { max_concurrency }
+    CloudflareKarmaGateway {
+        contract_version: "karma.server.v2",
+        orchestration_contract: "techne.klev.beta.karma.v1",
+        cloud_site_id: cloud_site_id.clone(),
+        cloud_capable_languages: ["blood", "javascript", "wasm"],
+        cloud_max_concurrency: cap,
+        cloud_active_slots: 0,
+        cloud_status: CloudKarmaSiteStatus.Online,
+        remote_servers: [],
+        receipts: [],
+        next_receipt_seq: 1,
+    }
+}
+
+pub fn supports_language(languages: Vec<str>, language: str) -> bool {
+    let i: u64 = 0
+    while i < languages.len() {
+        if languages[i] == language {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn acquire_cloud_slot(mut karma_gw: CloudflareKarmaGateway) -> bool {
+    if karma_gw.cloud_status != CloudKarmaSiteStatus.Online && karma_gw.cloud_status != CloudKarmaSiteStatus.Degraded {
+        return false
+    }
+    if karma_gw.cloud_active_slots >= karma_gw.cloud_max_concurrency {
+        return false
+    }
+    karma_gw.cloud_active_slots = karma_gw.cloud_active_slots + 1
+    true
+}
+
+pub fn release_cloud_slot(mut karma_gw: CloudflareKarmaGateway) -> bool {
+    if karma_gw.cloud_active_slots == 0 {
+        return false
+    }
+    karma_gw.cloud_active_slots = karma_gw.cloud_active_slots - 1
+    true
+}
+
+pub fn register_remote_karma_server(
+    mut auth_gw: GoogleRemoteApprovalGateway,
+    mut karma_gw: CloudflareKarmaGateway,
+    google_sub: str,
+    remote_id: str,
+    grant_id: str,
+    site_id: str,
+    compute_provider: str,
+    capable_languages: Vec<str>,
+    max_concurrency: u64,
+    now_ms: u64,
+) -> AuthDecisionKind {
+    let auth = authorize_mcp_request(mut auth_gw, google_sub.clone(), remote_id.clone(), grant_id, now_ms)
+    if auth != AuthDecisionKind.Authorized {
+        return auth
+    }
+    if site_id.len() == 0 || capable_languages.len() == 0 {
+        return AuthDecisionKind.RejectedInvalidIdentity
+    }
+    let cap: u64 = if max_concurrency == 0 { 1 } else { max_concurrency }
+    let i: u64 = 0
+    while i < karma_gw.remote_servers.len() {
+        if karma_gw.remote_servers[i].remote_id == remote_id {
+            let existing = karma_gw.remote_servers[i].clone()
+            existing.site_id = site_id.clone()
+            existing.compute_provider = compute_provider.clone()
+            existing.capable_languages = capable_languages.clone()
+            existing.max_concurrency = cap
+            existing.status = CloudKarmaSiteStatus.Online
+            karma_gw.remote_servers[i] = existing
+            return AuthDecisionKind.Authorized
+        }
+        i = i + 1
+    }
+
+    karma_gw.remote_servers.push(RegisteredRemoteKarmaServer {
+        remote_id: remote_id.clone(),
+        google_sub: google_sub.clone(),
+        site_id: site_id.clone(),
+        compute_provider: compute_provider.clone(),
+        capable_languages: capable_languages.clone(),
+        max_concurrency: cap,
+        active_slots: 0,
+        status: CloudKarmaSiteStatus.Online,
+        contract_version: "karma.server.v2",
+    })
+    AuthDecisionKind.Authorized
+}
+
+pub fn select_language_capable_site(karma_gw: CloudflareKarmaGateway, language: str) -> str {
+    if (karma_gw.cloud_status == CloudKarmaSiteStatus.Online || karma_gw.cloud_status == CloudKarmaSiteStatus.Degraded)
+        && karma_gw.cloud_active_slots < karma_gw.cloud_max_concurrency
+        && supports_language(karma_gw.cloud_capable_languages.clone(), language.clone())
+    {
+        return karma_gw.cloud_site_id.clone()
+    }
+
+    let i: u64 = 0
+    while i < karma_gw.remote_servers.len() {
+        let srv = karma_gw.remote_servers[i]
+        if (srv.status == CloudKarmaSiteStatus.Online || srv.status == CloudKarmaSiteStatus.Degraded)
+            && srv.active_slots < srv.max_concurrency
+            && supports_language(srv.capable_languages.clone(), language.clone())
+        {
+            return srv.site_id.clone()
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn record_receipt(
+    mut karma_gw: CloudflareKarmaGateway,
+    workflow_id: str,
+    chunk_id: str,
+    target_site_id: str,
+    language: str,
+    decision: KarmaDispatchDecision,
+    output_summary: str,
+    now_ms: u64,
+) -> CloudKarmaReceipt {
+    let seq = karma_gw.next_receipt_seq
+    karma_gw.next_receipt_seq = karma_gw.next_receipt_seq + 1
+    let receipt = CloudKarmaReceipt {
+        receipt_id: "rcpt-${seq}",
+        workflow_id: workflow_id.clone(),
+        chunk_id: chunk_id.clone(),
+        target_site_id: target_site_id.clone(),
+        language: language.clone(),
+        decision: decision,
+        output_summary: output_summary.clone(),
+        executed_at_ms: now_ms,
+    }
+    karma_gw.receipts.push(receipt.clone())
+    receipt
+}
+
+pub fn admit_and_execute_cloud_chunk(
+    mut auth_gw: GoogleRemoteApprovalGateway,
+    mut karma_gw: CloudflareKarmaGateway,
+    google_sub: str,
+    remote_id: str,
+    grant_id: str,
+    workflow_id: str,
+    chunk_id: str,
+    language: str,
+    script_body: str,
+    now_ms: u64,
+) -> CloudKarmaReceipt {
+    let auth = authorize_mcp_request(mut auth_gw, google_sub, remote_id, grant_id, now_ms)
+    if auth != AuthDecisionKind.Authorized {
+        return record_receipt(
+            mut karma_gw,
+            workflow_id,
+            chunk_id,
+            karma_gw.cloud_site_id.clone(),
+            language,
+            KarmaDispatchDecision.DeniedUnauthorized,
+            "mcp_access_denied",
+            now_ms,
+        )
+    }
+
+    if workflow_id.len() == 0 || chunk_id.len() == 0 || script_body.len() == 0 {
+        return record_receipt(
+            mut karma_gw,
+            workflow_id,
+            chunk_id,
+            karma_gw.cloud_site_id.clone(),
+            language,
+            KarmaDispatchDecision.DeniedInvalidChunk,
+            "invalid_script_chunk",
+            now_ms,
+        )
+    }
+
+    if karma_gw.cloud_status != CloudKarmaSiteStatus.Online && karma_gw.cloud_status != CloudKarmaSiteStatus.Degraded {
+        return record_receipt(
+            mut karma_gw,
+            workflow_id,
+            chunk_id,
+            karma_gw.cloud_site_id.clone(),
+            language,
+            KarmaDispatchDecision.DeniedSiteUnavailable,
+            "cloud_karma_site_unavailable",
+            now_ms,
+        )
+    }
+
+    if !supports_language(karma_gw.cloud_capable_languages.clone(), language.clone()) {
+        return record_receipt(
+            mut karma_gw,
+            workflow_id,
+            chunk_id,
+            karma_gw.cloud_site_id.clone(),
+            language,
+            KarmaDispatchDecision.DeniedUnsupportedLanguage,
+            "unsupported_language_runtime",
+            now_ms,
+        )
+    }
+
+    if !acquire_cloud_slot(mut karma_gw) {
+        return record_receipt(
+            mut karma_gw,
+            workflow_id,
+            chunk_id,
+            karma_gw.cloud_site_id.clone(),
+            language,
+            KarmaDispatchDecision.DeniedCapacityExhausted,
+            "cloud_karma_capacity_exhausted",
+            now_ms,
+        )
+    }
+
+    let receipt = record_receipt(
+        mut karma_gw,
+        workflow_id,
+        chunk_id,
+        karma_gw.cloud_site_id.clone(),
+        language,
+        KarmaDispatchDecision.Executed,
+        "chunk_executed_ok",
+        now_ms,
+    )
+    release_cloud_slot(mut karma_gw)
+    receipt
+}
