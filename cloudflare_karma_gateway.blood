@@ -117,7 +117,7 @@ pub fn register_remote_karma_server(
     max_concurrency: u64,
     now_ms: u64,
 ) -> AuthDecisionKind {
-    let auth = authorize_mcp_request(mut auth_gw, google_sub.clone(), remote_id.clone(), grant_id, now_ms)
+    let auth = authorize_mcp_request(mut auth_gw, google_sub, remote_id, grant_id, now_ms)
     if auth != AuthDecisionKind.Authorized {
         return auth
     }
@@ -157,7 +157,7 @@ pub fn register_remote_karma_server(
 pub fn select_language_capable_site(karma_gw: CloudflareKarmaGateway, language: str) -> str {
     if (karma_gw.cloud_status == CloudKarmaSiteStatus.Online || karma_gw.cloud_status == CloudKarmaSiteStatus.Degraded)
         && karma_gw.cloud_active_slots < karma_gw.cloud_max_concurrency
-        && supports_language(karma_gw.cloud_capable_languages.clone(), language.clone())
+        && supports_language(karma_gw.cloud_capable_languages, language)
     {
         return karma_gw.cloud_site_id.clone()
     }
@@ -167,7 +167,7 @@ pub fn select_language_capable_site(karma_gw: CloudflareKarmaGateway, language: 
         let srv = karma_gw.remote_servers[i]
         if (srv.status == CloudKarmaSiteStatus.Online || srv.status == CloudKarmaSiteStatus.Degraded)
             && srv.active_slots < srv.max_concurrency
-            && supports_language(srv.capable_languages.clone(), language.clone())
+            && supports_language(srv.capable_languages, language)
         {
             return srv.site_id.clone()
         }
@@ -254,7 +254,7 @@ pub fn admit_and_execute_cloud_chunk(
         )
     }
 
-    if !supports_language(karma_gw.cloud_capable_languages.clone(), language.clone()) {
+    if !supports_language(karma_gw.cloud_capable_languages, language) {
         return record_receipt(
             mut karma_gw,
             workflow_id,
