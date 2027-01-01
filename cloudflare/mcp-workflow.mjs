@@ -665,7 +665,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
   return { ok: false, error: `UNSUPPORTED_OPERATION:${op}` };
 }
 
-export async function handleMcpJsonRpc(request, env, originUrl) {
+export async function handleMcpJsonRpc(request, env, originUrl, options = {}) {
   const body = await request.json().catch(() => null);
   if (!body || body.jsonrpc !== '2.0') {
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' } }), { status: 400, headers: { 'content-type': 'application/json' } });
@@ -674,6 +674,7 @@ export async function handleMcpJsonRpc(request, env, originUrl) {
   const method = body.method;
   const params = body.params || {};
   const ownerId = request.headers.get('x-ataverse-owner-id') || 'owner_default';
+  const mcpUrl = options.mcpUrl || `${originUrl}/mcp`;
 
   if (method === 'initialize') {
     return new Response(JSON.stringify({
@@ -681,7 +682,9 @@ export async function handleMcpJsonRpc(request, env, originUrl) {
       result: {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'ataverse-cloud-mcp', version: '2.0.0' },
+        serverInfo: { name: 'ataverse-cloud', version: '2.0.0' },
+        main_url: originUrl,
+        mcp_url: mcpUrl,
       },
     }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
@@ -700,13 +703,25 @@ export async function handleMcpJsonRpc(request, env, originUrl) {
     } else if (toolName === 'ataverse_workflow_nodes') {
       payload = await handleWorkflowOperation('nodes', args, { ownerId }, env);
     } else if (toolName === 'ataverse_working_brain') {
-      if (args.action === 'bind' && args.working_brain_id) memSessionBrain.set(ownerId, args.working_brain_id);
+      await hydrateOwnerState(ownerId);
+      if (args.action === 'bind' && args.working_brain_id) {
+        memSessionBrain.set(ownerId, args.working_brain_id);
+        await persistOwnerState(ownerId);
+      }
       payload = { ok: true, ownerId, workingBrainId: memSessionBrain.get(ownerId) || null };
     } else if (toolName === 'ataverse_remote_connect') {
+      const remotes = typeof options.listAtaverseRemotes === 'function'
+        ? await options.listAtaverseRemotes().catch(() => [])
+        : [];
+      const onlineRemotes = remotes.filter((r) => r.online);
       payload = {
-        ok: true, protocol: 'ataverse.remote.direct-mcp.v1',
-        deviceId: args.device_id || null, platform: args.platform || 'auto',
+        ok: true,
+        protocol: 'ataverse.remote.direct-mcp.v1',
+        deviceId: args.device_id || null,
+        platform: args.platform || 'auto',
         brokerEndpoint: `${originUrl}/v1/remote/direct-connect`,
+        onlineCount: onlineRemotes.length,
+        remotes,
       };
     } else {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown MCP tool: ${toolName}` } }), { status: 200, headers: { 'content-type': 'application/json' } });
