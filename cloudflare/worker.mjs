@@ -14,6 +14,7 @@ const karmaReceipts = new Map();
 function getConfig(env) {
   const supabaseUrl = (env.ATAVERSE_SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
   const supabaseSecretKey = env.ATAVERSE_SUPABASE_SECRET || "";
+  const passkeySecret = env.CF_PASSKEY_SECRET || supabaseSecretKey;
   return {
     siteId: "cf-edge-karma-01",
     authContract: "ataverse.google.remote.mcp.auth.v1",
@@ -22,6 +23,8 @@ function getConfig(env) {
     maxConcurrency: 16,
     supabaseUrl,
     supabaseSecretKey,
+    passkeySecret,
+    passkeySource: env.CF_PASSKEY_SECRET ? "CF_PASSKEY_SECRET" : supabaseSecretKey ? "ATAVERSE_SUPABASE_SECRET" : "none",
     supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
   };
 }
@@ -65,8 +68,8 @@ async function sha256Hex(input) {
 }
 
 async function passkeySessionCookieValue(cfg) {
-  if (!cfg.supabaseSecretKey) return "";
-  const digest = await sha256Hex(`ataverse:passkey:${cfg.supabaseUrl}:${cfg.supabaseSecretKey}`);
+  if (!cfg.passkeySecret) return "";
+  const digest = await sha256Hex(`ataverse:passkey:${cfg.supabaseUrl}:${cfg.passkeySecret}`);
   return `passkey:${digest}`;
 }
 
@@ -77,7 +80,7 @@ function buildSessionCookie(value, maxAgeSeconds = 604800) {
 async function resolveAppSession(request, cfg) {
   const bearer = extractBearerToken(request);
   const cookieVal = parseCookie(request, "ataverse_session");
-  if (cookieVal && cookieVal.startsWith("passkey:") && cfg.supabaseSecretKey) {
+  if (cookieVal && cookieVal.startsWith("passkey:") && cfg.passkeySecret) {
     const expected = await passkeySessionCookieValue(cfg);
     if (cookieVal === expected) {
       return {
@@ -312,15 +315,15 @@ export default {
         );
       }
 
-      // AppAuthGate instance passkey unlock (matches ATAVERSE_SUPABASE_SECRET)
+      // AppAuthGate instance passkey unlock (CF_PASSKEY_SECRET with ATAVERSE_SUPABASE_SECRET fallback)
       if (request.method === "POST" && path === "/api/settings/auth/unlock") {
         const body = await request.json().catch(() => ({}));
         const passkey = typeof body.passkey === "string" ? body.passkey.trim() : "";
-        if (!cfg.supabaseSecretKey) {
+        if (!cfg.passkeySecret) {
           return json({ authenticated: false, error: "Instance passkey is not configured on this Worker." }, 503);
         }
-        if (!passkey || passkey !== cfg.supabaseSecretKey) {
-          return json({ authenticated: false, error: "Invalid instance passkey. Use Continue with Google or enter the configured ATAVERSE_SUPABASE_SECRET." }, 401);
+        if (!passkey || passkey !== cfg.passkeySecret) {
+          return json({ authenticated: false, error: "Invalid instance passkey. Use Continue with Google or enter the configured instance passkey." }, 401);
         }
         const cookieVal = await passkeySessionCookieValue(cfg);
         return json(
