@@ -10,14 +10,14 @@ const memoryApprovals = new Map();
 const karmaReceipts = new Map();
 
 function getConfig(env) {
-  const supabaseUrl = (env.ATAX_SUPABASE_URL || env.SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
-  const supabaseSecretKey = env.ATAX_SUPABASE_SECRET_KEY || env.SUPABASE_SECRET_KEY || "";
+  const supabaseUrl = (env.ATAVERSE_SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
+  const supabaseSecretKey = env.ATAVERSE_SUPABASE_SECRET || "";
   return {
-    siteId: env.ATAVERSE_SITE_ID || "cf-edge-karma-01",
-    authContract: env.ATAVERSE_AUTH_CONTRACT || "atax.google.remote.mcp.auth.v1",
-    karmaContract: env.ATAVERSE_KARMA_CONTRACT || "karma.server.v2",
-    orchestrationContract: env.ATAVERSE_ORCHESTRATION_CONTRACT || "techne.klev.beta.karma.v1",
-    maxConcurrency: Number(env.ATAVERSE_MAX_CONCURRENCY || 16),
+    siteId: "cf-edge-karma-01",
+    authContract: "ataverse.google.remote.mcp.auth.v1",
+    karmaContract: "karma.server.v2",
+    orchestrationContract: "techne.klev.beta.karma.v1",
+    maxConcurrency: 16,
     supabaseUrl,
     supabaseSecretKey,
     supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
