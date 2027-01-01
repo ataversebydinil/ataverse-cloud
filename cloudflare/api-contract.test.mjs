@@ -287,14 +287,14 @@ test("Worker exposes domain, main_url, mcp_domain, and mcp_url on health, settin
     new Request("https://ataverse.todadjp.workers.dev/mcp", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ataverse_worker_info", arguments: {} } }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ataverse_workflow", arguments: { operation: "operations.list" } } }),
     }),
     env
   );
   assert.equal(mcpCallRes.status, 200);
   const mcpCall = await mcpCallRes.json();
-  assert.equal(mcpCall.result.structuredContent.main_url, "https://ataverse.todadjp.workers.dev");
-  assert.equal(mcpCall.result.structuredContent.mcp_url, "https://ataverse.todadjp.workers.dev/mcp");
+  assert.equal(mcpCall.result.structuredContent.ok, true);
+  assert.equal(mcpCall.result.structuredContent.architecture, "atax-workflow-first-v1");
 });
 
 test("Worker honors ATAVERSE_DOMAIN, ATAVERSE_MAIN_URL, ATAVERSE_MCP_DOMAIN, and ATAVERSE_MCP_URL env overrides", async () => {
@@ -319,4 +319,103 @@ test("Worker honors ATAVERSE_DOMAIN, ATAVERSE_MAIN_URL, ATAVERSE_MCP_DOMAIN, and
   const pr = await prRes.json();
   assert.equal(pr.resource, "https://mcp.ataverse.example.com/mcp");
   assert.equal(pr.mcp_domain, "mcp.ataverse.example.com");
+});
+
+
+test("Remotes list excludes ATAX-only workers and marks stale Ataverse remotes offline", async () => {
+  const nowIso = new Date().toISOString();
+  const staleIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const sbRest = async (_cfg, path) => {
+    if (path.startsWith("atax_local_workers")) {
+      return [
+        {
+          worker_id: "A33f-legacy-api22",
+          hostname: "A33f",
+          platform: "android",
+          status: "idle",
+          last_heartbeat_at: nowIso,
+          capabilities: ["android", "atax-workflow-execution-v1"],
+          metadata: { protocolVersions: ["atax-workflow-execution-v1"] },
+        },
+        {
+          worker_id: "ataverse-stale-mac",
+          hostname: "Mac mini (stale)",
+          platform: "macos",
+          status: "online",
+          last_heartbeat_at: staleIso,
+          capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1"],
+          metadata: { product: "ataverse" },
+        },
+        {
+          worker_id: "ataverse-live-mac",
+          hostname: "Mac mini (live)",
+          platform: "macos",
+          status: "online",
+          last_heartbeat_at: nowIso,
+          capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1"],
+          metadata: { product: "ataverse" },
+        },
+      ];
+    }
+    return [];
+  };
+
+  const data = await callRoute("/api/substrate/workers", { sbRest });
+  assert.equal(data.workers.length, 2);
+  assert.equal(data.onlineCount, 1);
+  assert.equal(data.workers.some((w) => w.workerId === "A33f-legacy-api22"), false);
+  const stale = data.workers.find((w) => w.workerId === "ataverse-stale-mac");
+  const live = data.workers.find((w) => w.workerId === "ataverse-live-mac");
+  assert.equal(stale.online, false);
+  assert.equal(stale.status, "offline");
+  assert.equal(live.online, true);
+});
+
+test("Pending Mac mini remote approval surfaces in enroll/pending and agora/approvals and can be approved", async () => {
+  const approvals = [
+    {
+      request_id: "req_macmini_test_1",
+      google_sub: "owner@example.com",
+      email: "owner@example.com",
+      display_name: "Owner",
+      device_label: "ataverse-remote-macOS",
+      platform: "desktop",
+      requested_scopes: ["mcp:read", "mcp:execute", "mcp:direct", "device:control"],
+      approved_scopes: [],
+      status: "pending",
+      created_at: new Date().toISOString(),
+    },
+  ];
+  const sbRest = async (_cfg, path, opts = {}) => {
+    if (path.startsWith("ataverse_remote_approvals")) {
+      if (opts.method === "PATCH") {
+        approvals[0] = { ...approvals[0], ...opts.body };
+        return [approvals[0]];
+      }
+      if (path.includes("status=eq.pending")) {
+        return approvals.filter((r) => r.status === "pending");
+      }
+      return approvals;
+    }
+    return [];
+  };
+
+  const pending = await callRoute("/api/local-workers/enroll/pending", { sbRest });
+  assert.equal(pending.ok, true);
+  assert.equal(pending.enrollments.length, 1);
+  assert.equal(pending.enrollments[0].request_id, "req_macmini_test_1");
+  assert.equal(pending.enrollments[0].deviceName, "ataverse-remote-macOS");
+
+  const agora = await callRoute("/api/agora/approvals", { sbRest });
+  assert.equal(agora.ok, true);
+  assert.equal(agora.approvals.some((a) => a.id === "req_macmini_test_1"), true);
+
+  const approved = await callRoute("/api/local-workers/enroll/approve", {
+    method: "POST",
+    body: { requestId: "req_macmini_test_1" },
+    sbRest,
+  });
+  assert.equal(approved.ok, true);
+  assert.equal(approved.status, "approved");
+  assert.equal(approvals[0].status, "approved");
 });
