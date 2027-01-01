@@ -29,7 +29,7 @@ const ROBOTS_TXT = "User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /v1/\n";
 const FAVICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#0B0F14"/><path d="M6 25L12 11L16 17L21 8L26 25H6Z" fill="none" stroke="#DFE4D8" stroke-width="2" stroke-linejoin="miter"/><circle cx="21" cy="8" r="2.4" fill="#38BDF8"/></svg>';
 const INSTALL_SH =
-  '#!/usr/bin/env sh\nset -eu\nexport ATAVERSE_URL="${ATAVERSE_URL:-https://ataverse.todadjp.workers.dev}"\nINSTALL_URL="https://github.com/dinilsdesktopapps/apps/releases/download/linux-v2.0.0/install-atax-remote.sh"\ncurl -fsSL "$INSTALL_URL" | bash -s -- "$@"\n';
+  '#!/usr/bin/env sh\nset -eu\nexport ATAVERSE_URL="${ATAVERSE_URL:-https://ataverse.todadjp.workers.dev}"\nMANIFEST_URL="https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/ataverse-linux-latest.json"\nINSTALL_URL="$(curl -fsSL "$MANIFEST_URL" 2>/dev/null | sed -n \'s/.*"installScriptUrl"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' | head -n1)"\nINSTALL_URL="${INSTALL_URL:-https://github.com/dinilsdesktopapps/apps/releases/download/ataverse-linux-v1.0.0/install-ataverse-remote.sh}"\ncurl -fsSL "$INSTALL_URL" | bash -s -- "$@"\n';
 
 const memoryApprovals = new Map();
 const karmaReceipts = new Map();
@@ -459,6 +459,32 @@ export default {
         }, 201);
       }
 
+      // Poll remote approval status by request_id, google_sub, or email
+      if (request.method === "GET" && path === "/v1/remote/auth/status") {
+        const requestId = url.searchParams.get("request_id") || "";
+        const googleSub = url.searchParams.get("google_sub") || "";
+        const email = url.searchParams.get("email") || "";
+        const requests = await listApprovalRecords(cfg, "");
+        const match = requests.find(
+          (r) =>
+            (requestId && r.request_id === requestId) ||
+            (googleSub && r.google_sub === googleSub) ||
+            (email && r.email === email)
+        );
+        if (!match) {
+          return json({ ok: true, found: false, status: "not_found", approved: false });
+        }
+        return json({
+          ok: true,
+          found: true,
+          request_id: match.request_id,
+          status: match.status,
+          approved: match.status === "approved",
+          approved_scopes: match.approved_scopes || [],
+          request: match,
+        });
+      }
+
       // List approval requests
       if (request.method === "GET" && path === "/v1/remote/auth/requests") {
         const statusFilter = url.searchParams.get("status") || "";
@@ -552,8 +578,8 @@ export default {
         return json(receipt, 202);
       }
 
-      // Delegate SPA API routes to modular handler (always returns JSON/SSE, never SPA HTML)
-      if (path.startsWith("/api/")) {
+      // Delegate SPA API routes and /v1/remote/direct-connect* to modular handler
+      if (path.startsWith("/api/") || path.startsWith("/v1/remote/direct-connect") || path === "/v1/remote/register") {
         const apiRes = await handleSpaApiRequest({
           request,
           cfg,

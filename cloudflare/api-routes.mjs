@@ -83,6 +83,40 @@ async function sbRestSafe(cfg, sbRest, path, fallback = [], options = {}) {
   }
 }
 
+const directRemoteRegistry = new Map();
+
+async function signDirectSessionToken(secret, payloadObj) {
+  const payloadJson = JSON.stringify(payloadObj);
+  const payloadB64 = btoa(payloadJson).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const keyData = new TextEncoder().encode(secret || "ataverse-direct-mcp-ephemeral");
+  const key = await crypto.subtle.importKey("raw", keyData, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payloadB64));
+  const sigHex = Array.from(new Uint8Array(sigBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${payloadB64}.${sigHex}`;
+}
+
+async function verifyDirectSessionToken(secret, token) {
+  if (typeof token !== "string" || !token.includes(".")) return { valid: false, reason: "malformed_token" };
+  const [payloadB64, sigHex] = token.split(".");
+  if (!payloadB64 || !sigHex) return { valid: false, reason: "malformed_token" };
+  const keyData = new TextEncoder().encode(secret || "ataverse-direct-mcp-ephemeral");
+  const key = await crypto.subtle.importKey("raw", keyData, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payloadB64));
+  const expectedHex = Array.from(new Uint8Array(sigBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  if (sigHex !== expectedHex) return { valid: false, reason: "invalid_signature" };
+  try {
+    const b64 = payloadB64.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
+    if (payload.exp && Date.now() > Number(payload.exp)) {
+      return { valid: false, reason: "expired", payload };
+    }
+    return { valid: true, payload };
+  } catch {
+    return { valid: false, reason: "invalid_payload" };
+  }
+}
+
 export async function handleSpaApiRequest({ request, cfg, url, path, method, json, corsHeaders, sbRest }) {
   const nowIso = new Date().toISOString();
 
@@ -642,6 +676,187 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     return json({ ok: true, path, items: [], data: {} });
   }
 
+  // --- Direct MCP-Client <-> ATAVERSE Remote Registration & Rendezvous ---
+  if (
+    method === "POST" &&
+    (path === "/api/remote/register" || path === "/v1/remote/register" || path === "/api/local-workers/heartbeat")
+  ) {
+    const body = await request.json().catch(() => ({}));
+    const workerId = String(body.workerId || body.worker_id || body.deviceId || "").trim();
+    if (!workerId) {
+      return json({ ok: false, error: "workerId is required" }, 400);
+    }
+    const directEndpointUrl =
+      typeof (body.directEndpointUrl || body.direct_endpoint_url || body.endpointUrl) === "string"
+        ? String(body.directEndpointUrl || body.direct_endpoint_url || body.endpointUrl).trim()
+        : null;
+    const directWsUrl =
+      typeof (body.directWsUrl || body.direct_ws_url) === "string"
+        ? String(body.directWsUrl || body.direct_ws_url).trim()
+        : null;
+    const entry = {
+      workerId,
+      platform: String(body.platform || "linux").toLowerCase(),
+      hostname: body.hostname || body.deviceLabel || workerId,
+      arch: body.arch || null,
+      appVersion: body.appVersion || body.version || "1.0.0",
+      runtime: body.runtime || "ataverse-blood",
+      directEndpointUrl,
+      directWsUrl,
+      localWorkflowExecution: body.localWorkflowExecution !== false,
+      bypassesSupabaseLedger: true,
+      capabilities: body.capabilities || {
+        computerControl: true,
+        uiAutomation: true,
+        localWorkflowEngine: true,
+        localMcpServer: true,
+        karmaLanguages: ["blood", "javascript", "python", "shell"],
+      },
+      online: true,
+      lastHeartbeatAt: nowIso,
+    };
+    directRemoteRegistry.set(workerId, entry);
+    await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}`, null, {
+      method: "PATCH",
+      body: {
+        status: "online",
+        last_heartbeat_at: nowIso,
+        platform: entry.platform,
+        hostname: entry.hostname,
+      },
+    });
+    return json({
+      ok: true,
+      protocol: "ataverse.remote.direct-mcp.v1",
+      worker: entry,
+      directConnectAvailable: Boolean(directEndpointUrl || directWsUrl),
+    });
+  }
+
+  if (method === "POST" && (path === "/api/remote/direct-connect/verify" || path === "/v1/remote/direct-connect/verify")) {
+    const body = await request.json().catch(() => ({}));
+    const token = String(body.sessionToken || body.token || "").trim();
+    const result = await verifyDirectSessionToken(cfg.passkeySecret || cfg.supabaseSecretKey, token);
+    return json({ ok: result.valid, protocol: "ataverse.remote.direct-mcp.v1", ...result }, result.valid ? 200 : 401);
+  }
+
+  const directGetMatch = path.match(/^\/(?:api|v1)\/remote\/direct-connect\/([^/]+)$/);
+  if (
+    (method === "POST" &&
+      (path === "/api/remote/direct-connect" ||
+        path === "/v1/remote/direct-connect" ||
+        path === "/api/local-workers/direct-session")) ||
+    (method === "GET" && (path === "/api/remote/direct-connect" || path === "/v1/remote/direct-connect" || Boolean(directGetMatch)))
+  ) {
+    const body = method === "POST" ? await request.json().catch(() => ({})) : {};
+    const requestedWorkerId =
+      (directGetMatch && decodeSeg(directGetMatch[1])) ||
+      url.searchParams.get("workerId") ||
+      body.workerId ||
+      body.worker_id ||
+      "";
+    const workers = asArray(await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", []));
+    const mergedMap = new Map();
+    for (const w of workers) {
+      const id = w && (w.worker_id || w.id);
+      if (!id) continue;
+      mergedMap.set(id, {
+        workerId: id,
+        platform: w.platform || null,
+        hostname: w.hostname || w.name || id,
+        arch: w.arch || null,
+        online: w.online !== false && w.status !== "offline",
+        status: w.status || "online",
+        lastHeartbeatAt: w.last_heartbeat_at || null,
+        directEndpointUrl: w.direct_endpoint_url || w.directEndpointUrl || null,
+        directWsUrl: w.direct_ws_url || w.directWsUrl || null,
+        localWorkflowExecution: true,
+        bypassesSupabaseLedger: true,
+        capabilities: w.capabilities || {
+          computerControl: true,
+          uiAutomation: true,
+          localWorkflowEngine: true,
+          localMcpServer: true,
+        },
+      });
+    }
+    for (const [id, reg] of directRemoteRegistry.entries()) {
+      mergedMap.set(id, { ...(mergedMap.get(id) || {}), ...reg, online: true });
+    }
+    const allRemotes = Array.from(mergedMap.values());
+    if (method === "GET" && !requestedWorkerId) {
+      return json({
+        ok: true,
+        protocol: "ataverse.remote.direct-mcp.v1",
+        remotes: allRemotes,
+        onlineCount: allRemotes.filter((r) => r.online).length,
+        fetchedAt: nowIso,
+      });
+    }
+    const target = requestedWorkerId
+      ? allRemotes.find((r) => r.workerId === requestedWorkerId)
+      : allRemotes.find((r) => r.online);
+    if (!target) {
+      return json(
+        {
+          ok: false,
+          error: requestedWorkerId ? `Remote worker ${requestedWorkerId} not found` : "No online ATAVERSE Remote available",
+          availableWorkers: allRemotes.map((r) => r.workerId),
+        },
+        404
+      );
+    }
+    if (!target.online) {
+      return json({ ok: false, error: `Remote worker ${target.workerId} is offline`, worker: target }, 503);
+    }
+    const ttlSeconds = Math.min(Math.max(Number(body.ttlSeconds || 900) || 900, 30), 3600);
+    const issuedAtMs = Date.now();
+    const expiresAtMs = issuedAtMs + ttlSeconds * 1000;
+    const sessionId = `dmcp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const scopes = Array.isArray(body.scopes) && body.scopes.length > 0
+      ? body.scopes
+      : ["mcp:direct", "workflow:local", "device:control", "automation:execute"];
+    const tokenPayload = {
+      sid: sessionId,
+      wid: target.workerId,
+      cid: String(body.clientId || body.client_id || "mcp-client"),
+      scopes,
+      mode: "on_device_direct",
+      iat: issuedAtMs,
+      exp: expiresAtMs,
+    };
+    const sessionToken = await signDirectSessionToken(cfg.passkeySecret || cfg.supabaseSecretKey, tokenPayload);
+    const transport = target.directEndpointUrl
+      ? "direct_http"
+      : target.directWsUrl
+      ? "direct_ws"
+      : "cloud_rendezvous_tunnel";
+    const directEndpoint =
+      target.directEndpointUrl ||
+      target.directWsUrl ||
+      `${url.origin}/api/remote/direct-connect/${encodeURIComponent(target.workerId)}`;
+    return json({
+      ok: true,
+      protocol: "ataverse.remote.direct-mcp.v1",
+      sessionId,
+      workerId: target.workerId,
+      platform: target.platform,
+      hostname: target.hostname,
+      transport,
+      directEndpoint,
+      directEndpointUrl: target.directEndpointUrl,
+      directWsUrl: target.directWsUrl,
+      executionMode: "on_device_direct",
+      bypassesSupabaseLedger: true,
+      capabilities: target.capabilities,
+      scopes,
+      sessionToken,
+      issuedAt: new Date(issuedAtMs).toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      verifyUrl: `${url.origin}/api/remote/direct-connect/verify`,
+    });
+  }
+
   // --- ATAVERSE Remote Downloads & Release Manifest ---
   if (method === "GET" && (
     path === "/api/remote/downloads" ||
@@ -703,63 +918,63 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       const latestAvailable = releases.find((r) => r.downloadUrl) || null;
       const catalogMeta = {
         macos: {
-          title: "ATAX Remote for macOS",
-          badge: "Universal .zip",
-          subtitle: "Native Apple Silicon & Intel desktop companion",
+          title: "ATAVERSE Remote for macOS",
+          badge: "App Bundle .zip",
+          subtitle: "Shared Blood backend + ATAVERSE React UI with on-device workflows, computer control & direct MCP",
           repository: "dinilsdesktopapps/apps",
           portalUrl: "https://github.com/dinilsdesktopapps/apps",
           releasesUrl: "https://github.com/dinilsdesktopapps/apps/releases",
-          manifestUrl: "https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/macos-latest.json",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/ataverse-macos-latest.json",
           cliCommand: null,
           steps: [
-            "Download and unzip ATAX-Remote-macOS-universal.zip",
-            "Move ATAX Remote.app to Applications and open",
-            "Sign in and pair with your ATAVERSE workspace",
+            "Download and unzip ATAVERSE-Remote-macOS-x86_64.zip",
+            "Move ATAVERSE Remote.app to Applications and open",
+            "Send approval request to ATAVERSE Cloud and enable direct MCP + on-device workflows",
           ],
         },
         linux: {
-          title: "ATAX Remote for Linux",
+          title: "ATAVERSE Remote for Linux",
           badge: "Tarball + CLI",
-          subtitle: "Headless & desktop Linux worker daemon",
+          subtitle: "Shared Blood backend + ATAVERSE React UI with on-device workflows, computer control & direct MCP",
           repository: "dinilsdesktopapps/apps",
           portalUrl: "https://github.com/dinilsdesktopapps/apps",
           releasesUrl: "https://github.com/dinilsdesktopapps/apps/releases",
-          manifestUrl: "https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/linux-latest.json",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/ataverse-linux-latest.json",
           cliCommand: `curl -fsSL ${url.origin}/install.sh | sh`,
           steps: [
             "Run the install command in your terminal",
-            "Authenticate with your ATAVERSE workspace",
-            "Start the local worker daemon",
+            "Send approval request to ATAVERSE Cloud from the shared ATAVERSE UI",
+            "Run workflows directly on-device and accept direct MCP client connections",
           ],
         },
         android: {
-          title: "ATAX Remote for Android",
+          title: "ATAVERSE Remote for Android",
           badge: "APK",
-          subtitle: "Mobile node and companion app for Android",
+          subtitle: "Shared Blood backend + ATAVERSE React UI with on-device workflows, device automation & direct MCP",
           repository: "dinilsmobileapps/apps",
           portalUrl: "https://github.com/dinilsmobileapps/apps",
           releasesUrl: "https://github.com/dinilsmobileapps/apps/releases",
-          manifestUrl: "https://raw.githubusercontent.com/dinilsmobileapps/apps/main/android-latest.json",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsmobileapps/apps/main/ataverse-android-latest.json",
           cliCommand: null,
           steps: [
-            "Download the APK on your Android device",
+            "Download the ATAVERSE Remote APK on your Android device",
             "Allow installs from your browser when prompted",
-            "Open ATAX Remote and connect to your ATAVERSE URL",
+            "Open ATAVERSE Remote, send approval request to ATAVERSE Cloud, and enable on-device execution",
           ],
         },
         ios: {
-          title: "ATAX Remote for iOS",
+          title: "ATAVERSE Remote for iOS",
           badge: "IPA",
-          subtitle: "iOS companion package (unsigned IPA)",
+          subtitle: "Shared Blood backend + ATAVERSE React UI with on-device workflows & direct MCP (unsigned IPA)",
           repository: "dinilsmobileapps/apps",
           portalUrl: "https://github.com/dinilsmobileapps/apps",
           releasesUrl: "https://github.com/dinilsmobileapps/apps/releases",
-          manifestUrl: "https://raw.githubusercontent.com/dinilsmobileapps/apps/main/ios-latest.json",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsmobileapps/apps/main/ataverse-ios-latest.json",
           cliCommand: null,
           steps: [
-            "Download the unsigned IPA package",
+            "Download the ATAVERSE Remote unsigned IPA package",
             "Sign and install with AltStore, Sideloadly, or Xcode",
-            "Connect to your ATAVERSE workspace",
+            "Open ATAVERSE Remote and send approval request to ATAVERSE Cloud",
           ],
         },
       };
