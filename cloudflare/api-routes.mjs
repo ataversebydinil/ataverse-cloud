@@ -535,6 +535,10 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
   }
 
   // --- Settings: accounts / providers / credentials ---
+  if (method === "GET" && path === "/api/settings/status") {
+    return json({ ok: true, supabaseConfigured: Boolean(cfg.supabaseConfigured), fetchedAt: nowIso });
+  }
+
   if (method === "GET" && (path === "/api/settings/capabilities/overview" || path === "/api/settings/providers")) {
     return json({ ok: true, accounts: [] });
   }
@@ -640,16 +644,23 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
 
   // --- ATAVERSE Remote Downloads & Release Manifest ---
   if (method === "GET" && (
+    path === "/api/remote/downloads" ||
     path === "/api/ataverse-remote/version" ||
     path === "/api/ataverse-remote/latest" ||
     path === "/api/ataverse-remote/manifest" ||
     path.startsWith("/api/ataverse-remote/download/")
   )) {
-    const supportedPlatforms = ["linux", "macos", "android", "ios"];
+    const supportedPlatforms = ["macos", "linux", "android", "ios"];
+    const normalizePlatform = (raw) => {
+      const p = String(raw || "").trim().toLowerCase();
+      if (p === "darwin" || p === "osx" || p === "mac" || p === "macos") return "macos";
+      if (p === "win32" || p === "windows" || p === "win") return "windows";
+      return p;
+    };
     const rows = asArray(await sbRestSafe(cfg, sbRest, "atax_remote_releases?order=created_at.desc&limit=50", []));
     const normalizeRelease = (r) => {
       if (!r || typeof r !== "object") return null;
-      const platform = String(r.platform || r.os || "").toLowerCase();
+      const platform = normalizePlatform(r.platform || r.os || "");
       const rawUrl = r.download_url || r.downloadUrl || r.asset_url || r.assetUrl || r.url || "";
       const downloadUrl = typeof rawUrl === "string" && rawUrl.startsWith("https://") ? rawUrl : null;
       return {
@@ -657,6 +668,7 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
         version: r.version || r.tag || null,
         filename: r.filename || r.asset_name || r.assetName || null,
         sha256: r.sha256 || r.checksum || null,
+        sizeBytes: Number.isFinite(Number(r.size_bytes ?? r.sizeBytes)) ? Number(r.size_bytes ?? r.sizeBytes) : null,
         downloadUrl,
         publishedAt: r.published_at || r.publishedAt || r.created_at || null,
       };
@@ -672,6 +684,7 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
             version: match.version,
             filename: match.filename,
             sha256: match.sha256,
+            sizeBytes: match.sizeBytes,
             downloadUrl: match.downloadUrl,
             endpoint: `/api/ataverse-remote/download/${p}`,
             publishedAt: match.publishedAt,
@@ -686,10 +699,116 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
           };
     }
 
+    if (path === "/api/remote/downloads") {
+      const latestAvailable = releases.find((r) => r.downloadUrl) || null;
+      const catalogMeta = {
+        macos: {
+          title: "ATAX Remote for macOS",
+          badge: "Universal .zip",
+          subtitle: "Native Apple Silicon & Intel desktop companion",
+          repository: "dinilsdesktopapps/apps",
+          portalUrl: "https://github.com/dinilsdesktopapps/apps",
+          releasesUrl: "https://github.com/dinilsdesktopapps/apps/releases",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/macos-latest.json",
+          cliCommand: null,
+          steps: [
+            "Download and unzip ATAX-Remote-macOS-universal.zip",
+            "Move ATAX Remote.app to Applications and open",
+            "Sign in and pair with your ATAVERSE workspace",
+          ],
+        },
+        linux: {
+          title: "ATAX Remote for Linux",
+          badge: "Tarball + CLI",
+          subtitle: "Headless & desktop Linux worker daemon",
+          repository: "dinilsdesktopapps/apps",
+          portalUrl: "https://github.com/dinilsdesktopapps/apps",
+          releasesUrl: "https://github.com/dinilsdesktopapps/apps/releases",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsdesktopapps/apps/main/linux-latest.json",
+          cliCommand: `curl -fsSL ${url.origin}/install.sh | sh`,
+          steps: [
+            "Run the install command in your terminal",
+            "Authenticate with your ATAVERSE workspace",
+            "Start the local worker daemon",
+          ],
+        },
+        android: {
+          title: "ATAX Remote for Android",
+          badge: "APK",
+          subtitle: "Mobile node and companion app for Android",
+          repository: "dinilsmobileapps/apps",
+          portalUrl: "https://github.com/dinilsmobileapps/apps",
+          releasesUrl: "https://github.com/dinilsmobileapps/apps/releases",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsmobileapps/apps/main/android-latest.json",
+          cliCommand: null,
+          steps: [
+            "Download the APK on your Android device",
+            "Allow installs from your browser when prompted",
+            "Open ATAX Remote and connect to your ATAVERSE URL",
+          ],
+        },
+        ios: {
+          title: "ATAX Remote for iOS",
+          badge: "IPA",
+          subtitle: "iOS companion package (unsigned IPA)",
+          repository: "dinilsmobileapps/apps",
+          portalUrl: "https://github.com/dinilsmobileapps/apps",
+          releasesUrl: "https://github.com/dinilsmobileapps/apps/releases",
+          manifestUrl: "https://raw.githubusercontent.com/dinilsmobileapps/apps/main/ios-latest.json",
+          cliCommand: null,
+          steps: [
+            "Download the unsigned IPA package",
+            "Sign and install with AltStore, Sideloadly, or Xcode",
+            "Connect to your ATAVERSE workspace",
+          ],
+        },
+      };
+      const downloads = supportedPlatforms.map((p) => {
+        const entry = platforms[p];
+        const meta = catalogMeta[p];
+        return {
+          id: p,
+          platform: p,
+          title: meta.title,
+          badge: meta.badge,
+          subtitle: meta.subtitle,
+          filename: entry.filename || null,
+          downloadUrl: entry.downloadUrl || null,
+          fallbackDownloadUrl: entry.available ? entry.endpoint : null,
+          fallbackFilename: entry.filename || null,
+          repository: meta.repository,
+          portalUrl: meta.portalUrl,
+          releasesUrl: meta.releasesUrl,
+          manifestUrl: meta.manifestUrl,
+          version: entry.version || null,
+          sha256: entry.sha256 || null,
+          sizeBytes: entry.sizeBytes ?? null,
+          available: Boolean(entry.available),
+          cliCommand: meta.cliCommand,
+          steps: meta.steps,
+        };
+      });
+      return json({
+        ok: true,
+        repository: "dinilsdesktopapps/apps",
+        releasesUrl: "https://github.com/dinilsdesktopapps/apps/releases",
+        mobileRepository: "dinilsmobileapps/apps",
+        mobilePortalUrl: "https://github.com/dinilsmobileapps/apps",
+        mobileReleasesUrl: "https://github.com/dinilsmobileapps/apps/releases",
+        latestVersion: latestAvailable ? latestAvailable.version : null,
+        publishedAt: latestAvailable ? latestAvailable.publishedAt : null,
+        serverUrl: url.origin,
+        downloads,
+        platforms,
+        fetchedAt: nowIso,
+      });
+    }
+
     if (path.startsWith("/api/ataverse-remote/download/")) {
-      const plat = decodeSeg(path.slice("/api/ataverse-remote/download/".length)).toLowerCase();
+      const rawPlat = decodeSeg(path.slice("/api/ataverse-remote/download/".length));
+      const plat = normalizePlatform(rawPlat);
       if (!supportedPlatforms.includes(plat)) {
-        return json({ ok: false, error: "Unsupported platform", platform: plat, supported: supportedPlatforms }, 400);
+        return json({ ok: false, error: "Unsupported platform", platform: rawPlat, supported: supportedPlatforms }, 400);
       }
       const entry = platforms[plat];
       if (entry.available && entry.downloadUrl) {
