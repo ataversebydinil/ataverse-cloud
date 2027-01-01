@@ -6,7 +6,7 @@ workers_dev = true
 [assets]
 directory = "./dist"
 binding = "ASSETS"
-run_worker_first = ["/v1/*", "/api/*", "/auth/*", "/health", "/mcp", "/.well-known/*", "/oauth/consent", "/robots.txt", "/favicon.ico", "/install.sh"]
+run_worker_first = ["/v1/*", "/api/*", "/auth/*", "/health", "/mcp", "/.well-known/*", "/oauth/consent", "/robots.txt", "/favicon.ico", "/install.sh", "/master", "/brains", "/hydra", "/ferna", "/terra", "/deployments", "/intelligence", "/skills", "/workflows", "/messages", "/settings"]
 
 [vars]
 ATAVERSE_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co"
