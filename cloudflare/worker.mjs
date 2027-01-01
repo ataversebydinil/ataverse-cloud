@@ -631,14 +631,37 @@ export default {
 
       // Serve the exact TypeScript + React ATAX UI from Cloudflare Workers ASSETS
       if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
+        // For known SPA routes, serve index HTML directly with 200 (never let
+        // Cloudflare Assets auto-trailing-slash rewrite /index.html -> 307 /).
+        if (request.method === "GET" && KNOWN_SPA_PATHS.has(path)) {
+          const tryAsset = async (targetPath) => {
+            const targetUrl = new URL(targetPath, url.origin);
+            let res = await env.ASSETS.fetch(new Request(targetUrl, { method: "GET", headers: request.headers }));
+            if (res.status >= 300 && res.status < 400) {
+              const loc = res.headers.get("location");
+              if (loc) {
+                const locUrl = new URL(loc, url.origin);
+                res = await env.ASSETS.fetch(new Request(locUrl, { method: "GET", headers: request.headers }));
+              }
+            }
+            return res;
+          };
+          let indexRes = await tryAsset("/");
+          if (indexRes.status !== 200) {
+            indexRes = await tryAsset("/index.html");
+          }
+          if (indexRes.status === 200) {
+            const headers = new Headers(indexRes.headers);
+            headers.set("cache-control", "no-store, must-revalidate");
+            headers.set("x-ataverse-spa-fallback", path);
+            headers.set("x-ataverse-edge-fix", "no-307-v1");
+            return new Response(indexRes.body, { status: 200, headers });
+          }
+          return indexRes;
+        }
         const assetRes = await env.ASSETS.fetch(request);
         if (assetRes.status !== 404) {
           return assetRes;
-        }
-        // SPA fallback ONLY for known client-side React routes (preserves query deep links)
-        if (request.method === "GET" && KNOWN_SPA_PATHS.has(path)) {
-          const indexUrl = new URL("/index.html", url.origin);
-          return env.ASSETS.fetch(new Request(indexUrl, request));
         }
       }
 
