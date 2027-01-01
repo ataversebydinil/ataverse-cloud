@@ -532,42 +532,127 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
     };
   }
   if (op === 'execute' || op === 'rerun' || op === 'resume') {
-    const wf = input.workflow_id ? memWorkflows.get(input.workflow_id) : null;
-    const def = input.definition || wf?.definition;
+    const prevRunId = input.run_id || input.runId || '';
+    const prevRun = prevRunId ? memRuns.find((r) => r.runId === prevRunId && r.ownerId === ownerId) : null;
+    const wfId = input.workflow_id || input.workflowId || prevRun?.workflowId || '';
+    const wf = wfId && wfId !== 'inline' ? memWorkflows.get(wfId) : null;
+    const rawDef = input.definition || prevRun?.definitionSnapshot || wf?.definition;
+    if ((op === 'rerun' || op === 'resume') && prevRunId && !prevRun && !rawDef) {
+      return { ok: false, error: 'RUN_NOT_FOUND' };
+    }
+    const def = normalizeDefinition(rawDef);
     const val = validateWorkflowDag(def);
     if (!val.valid) return { ok: false, error: 'WORKFLOW_VALIDATION_FAILED', errors: val.errors };
     const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const targetMode = input.execution_mode === 'remote_local' ? 'on_device_local' : 'cloud_distributed_klev_mycelium_karma_gravity';
     const run = {
-      runId, workflowId: wf?.workflowId || input.workflow_id || 'inline', ownerId,
-      status: 'completed', executionMode: targetMode,
+      runId,
+      workflowId: wf?.workflowId || (wfId || 'inline'),
+      parentRunId: prevRun?.runId || null,
+      trigger: op,
+      ownerId,
+      status: 'completed',
+      executionMode: targetMode,
       definitionSnapshot: structuredClone(def),
-      checkpoints: def.nodes.map((n, idx) => ({ step: idx + 1, nodeId: n.id, status: 'completed', timestampMs: nowMs })),
-      startedAtMs: nowMs, finishedAtMs: nowMs,
+      checkpoints: def.nodes.map((n, idx) => ({
+        step: idx + 1,
+        nodeId: n.id,
+        category: n.category,
+        operation: n.operation,
+        status: 'completed',
+        timestampMs: nowMs,
+      })),
+      startedAtMs: nowMs,
+      finishedAtMs: nowMs,
     };
     memRuns.push(run);
-    return { ok: true, runId, workflowId: run.workflowId, status: run.status, executionMode: targetMode, checkpointCount: run.checkpoints.length };
+    await persistOwnerState(ownerId);
+    return {
+      ok: true,
+      runId,
+      workflowId: run.workflowId,
+      parentRunId: run.parentRunId,
+      trigger: op,
+      status: run.status,
+      executionMode: targetMode,
+      checkpointCount: run.checkpoints.length,
+    };
   }
-  if (op === 'inspect' || op === 'checkpoint') {
-    const run = memRuns.find((r) => r.runId === input.run_id && r.ownerId === ownerId);
+
+  if (op === 'cancel') {
+    const runId = input.run_id || input.runId || '';
+    const run = memRuns.find((r) => r.runId === runId && r.ownerId === ownerId);
     if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
-    return { ok: true, run };
+    run.status = 'cancelled';
+    run.cancelledAtMs = nowMs;
+    run.finishedAtMs = run.finishedAtMs || nowMs;
+    await persistOwnerState(ownerId);
+    return { ok: true, runId: run.runId, status: run.status, cancelledAtMs: run.cancelledAtMs, run };
   }
+
+  if (op === 'inspect') {
+    const runId = input.run_id || input.runId || '';
+    const wfId = input.workflow_id || input.workflowId || '';
+    if (runId) {
+      const run = memRuns.find((r) => r.runId === runId && r.ownerId === ownerId);
+      if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
+      return { ok: true, run };
+    }
+    if (wfId) {
+      const workflow = memWorkflows.get(wfId);
+      if (!workflow || workflow.ownerId !== ownerId) return { ok: false, error: 'WORKFLOW_NOT_FOUND' };
+      const recentRuns = memRuns.filter((r) => r.workflowId === wfId && r.ownerId === ownerId).slice(-10);
+      return { ok: true, workflow, recentRuns };
+    }
+    return { ok: false, error: 'RUN_OR_WORKFLOW_ID_REQUIRED' };
+  }
+
+  if (op === 'checkpoint') {
+    const runId = input.run_id || input.runId || '';
+    const run = memRuns.find((r) => r.runId === runId && r.ownerId === ownerId);
+    if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
+    return {
+      ok: true,
+      runId: run.runId,
+      workflowId: run.workflowId,
+      status: run.status,
+      checkpointCount: (run.checkpoints || []).length,
+      checkpoints: run.checkpoints || [],
+    };
+  }
+
   if (op === 'history') {
-    const runs = memRuns.filter((r) => r.ownerId === ownerId).slice(-50);
+    const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 200);
+    const wfFilter = input.workflow_id || input.workflowId || '';
+    const runs = memRuns
+      .filter((r) => r.ownerId === ownerId && (!wfFilter || r.workflowId === wfFilter))
+      .slice(-limit);
     return { ok: true, count: runs.length, runs };
   }
+
   if (op === 'fragments.discover') {
     const fragments = mineRecurringFragments(ownerId, nowMs, input);
-    return { ok: true, windowDays: 30, count: fragments.length, fragments };
+    await persistOwnerState(ownerId);
+    return { ok: true, windowDays: Number(input.window_days ?? input.windowDays ?? 30) || 30, count: fragments.length, fragments };
   }
-  if (op === 'fragments.search' || op === 'fragments.inspect') {
-    const q = String(input.query || '').toLowerCase();
+
+  if (op === 'fragments.search') {
+    const q = String(input.query || '').trim().toLowerCase();
     const list = [...memFragments.values()].filter((f) => f.ownerId === ownerId && (!q || JSON.stringify(f).toLowerCase().includes(q)));
     return { ok: true, count: list.length, fragments: list };
   }
+
+  if (op === 'fragments.inspect') {
+    const fragId = input.fragment_id || input.fragmentId || '';
+    if (!fragId) return { ok: false, error: 'FRAGMENT_ID_REQUIRED' };
+    const frag = memFragments.get(`${ownerId}:${fragId}`);
+    if (!frag) return { ok: false, error: 'FRAGMENT_NOT_FOUND' };
+    return { ok: true, fragment: frag };
+  }
+
   if (op === 'fragments.instantiate') {
-    const frag = memFragments.get(`${ownerId}:${input.fragment_id}`);
+    const fragId = input.fragment_id || input.fragmentId || '';
+    const frag = memFragments.get(`${ownerId}:${fragId}`);
     if (!frag) return { ok: false, error: 'FRAGMENT_NOT_FOUND' };
     const def = {
       name: input.workflow_name || frag.metadata.name,
@@ -576,6 +661,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
     };
     return { ok: true, definition: def, validation: validateWorkflowDag(def) };
   }
+
   return { ok: false, error: `UNSUPPORTED_OPERATION:${op}` };
 }
 
