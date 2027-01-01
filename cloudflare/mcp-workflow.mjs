@@ -370,6 +370,61 @@ function mineRecurringFragments(ownerId, nowMs = Date.now(), cfg = {}) {
   return fragments.sort((a, b) => (b.stats.recencyWeightedSupport - a.stats.recencyWeightedSupport) || a.canonicalSignature.localeCompare(b.canonicalSignature));
 }
 
+function buildIntentNodes(intentText) {
+  const lower = String(intentText || '').toLowerCase();
+  const steps = [];
+  const pushStep = (category, nodeKind, operation, config = {}) => {
+    if (steps.some((s) => s.nodeKind === nodeKind && s.operation === operation)) return;
+    steps.push({ category, nodeKind, kind: 'module_adapter', operation, config });
+  };
+
+  if (/\b(storage|file|files|read|write|doc|document|hydra|bucket|load)\b/.test(lower)) {
+    const op = /\b(write|save|store|upload)\b/.test(lower) ? 'write' : /\b(list)\b/.test(lower) ? 'list' : 'read';
+    pushStep('hydra', 'hydra.storage', op, {});
+  }
+  if (/\b(remote|mac|macos|linux|android|ios|device|desktop|local|os)\b/.test(lower)) {
+    const op = /\b(automate|automation|click|ui)\b/.test(lower) ? 'os_automation' : 'local_execute';
+    pushStep('remote', 'remote.device', op, {});
+  }
+  if (/\b(build|compile|test|job|compute|ferna|klev|karma|run)\b/.test(lower)) {
+    const op = /\b(decompose|klev)\b/.test(lower) ? 'klev_decompose' : 'run_job';
+    pushStep('ferna', 'ferna.compute', op, {});
+  }
+  if (/\b(deploy|release|publish|worker|cloudflare|terra|ship)\b/.test(lower)) {
+    const op = /\b(status|check|verify|inspect)\b/.test(lower) && !/\b(deploy|release|publish|ship)\b/.test(lower) ? 'inspect_status' : 'deploy';
+    pushStep('terra', 'terra.deploy', op, {});
+  }
+  if (/\b(decide|classify|route|triage|indra)\b/.test(lower)) {
+    pushStep('indra', 'indra.decisions', 'decide', {});
+  }
+  if (/\b(search|find|lookup|query|brain|neura|context)\b/.test(lower)) {
+    pushStep('neura', 'neura.working_brain', 'search', { mode: 'semantic' });
+  }
+  if (/\b(analyse|analyze|audit|inspect|review|health)\b/.test(lower)) {
+    pushStep('neura', 'neura.working_brain', 'analyse', {});
+  }
+  if (/\b(summarise|summarize|summary|report|digest)\b/.test(lower)) {
+    pushStep('neura', 'neura.working_brain', 'summarise', {});
+  }
+  if (/\b(email|mail|chat|notify|message|approval|approve|agora)\b/.test(lower)) {
+    const op = /\b(approval|approve)\b/.test(lower) ? 'request_approval' : /\b(email|mail)\b/.test(lower) ? 'send_email' : 'post_chat';
+    pushStep('agora', 'agora.message', op, {});
+  }
+
+  if (steps.length === 0) {
+    pushStep('neura', 'neura.working_brain', 'search', { mode: 'semantic' });
+    pushStep('neura', 'neura.working_brain', 'analyse', {});
+    pushStep('neura', 'neura.working_brain', 'summarise', {});
+  }
+
+  const nodes = steps.map((s, idx) => ({ id: `n${idx + 1}`, ...s }));
+  const edges = [];
+  for (let i = 0; i < nodes.length - 1; i++) {
+    edges.push({ from: nodes[i].id, to: nodes[i + 1].id, fromPort: 'out', toPort: 'in' });
+  }
+  return { nodes, edges };
+}
+
 async function composeFromIntent(intent, env) {
   let decisionMeta = { provider: 'google_decisions', model: 'gemini-decision-2', endpoint: GOOGLE_DECISIONS_URL, mode: 'deterministic_fallback' };
   const apiKey = env?.GOOGLE_AI_API_KEY || env?.GEMINI_API_KEY || '';
