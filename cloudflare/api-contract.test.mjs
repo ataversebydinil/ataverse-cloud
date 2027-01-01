@@ -217,3 +217,106 @@ test("Worker serves robots.txt/favicon.ico/install.sh non-SPA, 404s unknown rout
   assert.equal(deepLink.status, 200);
   assert.match(deepLink.headers.get("content-type") || "", /text\/html/);
 });
+
+test("Worker exposes domain, main_url, mcp_domain, and mcp_url on health, settings/status, well-known, and /mcp", async () => {
+  const env = {};
+
+  const healthRes = await worker.fetch(new Request("https://ataverse.todadjp.workers.dev/health"), env);
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.domain, "ataverse.todadjp.workers.dev");
+  assert.equal(health.main_url, "https://ataverse.todadjp.workers.dev");
+  assert.equal(health.mcp_domain, "ataverse.todadjp.workers.dev");
+  assert.equal(health.mcp_url, "https://ataverse.todadjp.workers.dev/mcp");
+  assert.equal(health.urls.main, "https://ataverse.todadjp.workers.dev");
+  assert.equal(health.urls.mcp, "https://ataverse.todadjp.workers.dev/mcp");
+
+  const statusRes = await worker.fetch(new Request("https://ataverse.todadjp.workers.dev/api/settings/status"), env);
+  assert.equal(statusRes.status, 200);
+  const status = await statusRes.json();
+  assert.equal(status.domain, "ataverse.todadjp.workers.dev");
+  assert.equal(status.mainUrl, "https://ataverse.todadjp.workers.dev");
+  assert.equal(status.mcpDomain, "ataverse.todadjp.workers.dev");
+  assert.equal(status.mcpUrl, "https://ataverse.todadjp.workers.dev/mcp");
+  assert.equal(status.backend.mcpUrl, "https://ataverse.todadjp.workers.dev/mcp");
+
+  const prRes = await worker.fetch(
+    new Request("https://ataverse.todadjp.workers.dev/.well-known/oauth-protected-resource"),
+    env
+  );
+  assert.equal(prRes.status, 200);
+  const pr = await prRes.json();
+  assert.equal(pr.resource, "https://ataverse.todadjp.workers.dev/mcp");
+  assert.equal(pr.domain, "ataverse.todadjp.workers.dev");
+  assert.equal(pr.main_url, "https://ataverse.todadjp.workers.dev");
+  assert.equal(pr.mcp_domain, "ataverse.todadjp.workers.dev");
+  assert.equal(pr.mcp_url, "https://ataverse.todadjp.workers.dev/mcp");
+
+  const asRes = await worker.fetch(
+    new Request("https://ataverse.todadjp.workers.dev/.well-known/oauth-authorization-server"),
+    env
+  );
+  assert.equal(asRes.status, 200);
+  const asMeta = await asRes.json();
+  assert.match(asMeta.issuer, /\/auth\/v1$/);
+  assert.match(asMeta.authorization_endpoint, /\/oauth\/authorize$/);
+
+  const mcpGetRes = await worker.fetch(new Request("https://ataverse.todadjp.workers.dev/mcp"), env);
+  assert.equal(mcpGetRes.status, 200);
+  const mcpGet = await mcpGetRes.json();
+  assert.equal(mcpGet.ok, true);
+  assert.equal(mcpGet.domain, "ataverse.todadjp.workers.dev");
+  assert.equal(mcpGet.main_url, "https://ataverse.todadjp.workers.dev");
+  assert.equal(mcpGet.mcp_domain, "ataverse.todadjp.workers.dev");
+  assert.equal(mcpGet.mcp_url, "https://ataverse.todadjp.workers.dev/mcp");
+
+  const mcpInitRes = await worker.fetch(
+    new Request("https://ataverse.todadjp.workers.dev/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    }),
+    env
+  );
+  assert.equal(mcpInitRes.status, 200);
+  const mcpInit = await mcpInitRes.json();
+  assert.equal(mcpInit.result.serverInfo.name, "ataverse-cloud");
+  assert.equal(mcpInit.result.mcp_url, "https://ataverse.todadjp.workers.dev/mcp");
+
+  const mcpCallRes = await worker.fetch(
+    new Request("https://ataverse.todadjp.workers.dev/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ataverse_worker_info", arguments: {} } }),
+    }),
+    env
+  );
+  assert.equal(mcpCallRes.status, 200);
+  const mcpCall = await mcpCallRes.json();
+  assert.equal(mcpCall.result.structuredContent.main_url, "https://ataverse.todadjp.workers.dev");
+  assert.equal(mcpCall.result.structuredContent.mcp_url, "https://ataverse.todadjp.workers.dev/mcp");
+});
+
+test("Worker honors ATAVERSE_DOMAIN, ATAVERSE_MAIN_URL, ATAVERSE_MCP_DOMAIN, and ATAVERSE_MCP_URL env overrides", async () => {
+  const customEnv = {
+    ATAVERSE_DOMAIN: "ataverse.example.com",
+    ATAVERSE_MAIN_URL: "https://ataverse.example.com",
+    ATAVERSE_MCP_DOMAIN: "mcp.ataverse.example.com",
+    ATAVERSE_MCP_URL: "https://mcp.ataverse.example.com/mcp",
+  };
+  const healthRes = await worker.fetch(new Request("https://ataverse.todadjp.workers.dev/health"), customEnv);
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.domain, "ataverse.example.com");
+  assert.equal(health.main_url, "https://ataverse.example.com");
+  assert.equal(health.mcp_domain, "mcp.ataverse.example.com");
+  assert.equal(health.mcp_url, "https://mcp.ataverse.example.com/mcp");
+
+  const prRes = await worker.fetch(
+    new Request("https://ataverse.todadjp.workers.dev/.well-known/oauth-protected-resource"),
+    customEnv
+  );
+  const pr = await prRes.json();
+  assert.equal(pr.resource, "https://mcp.ataverse.example.com/mcp");
+  assert.equal(pr.mcp_domain, "mcp.ataverse.example.com");
+});
