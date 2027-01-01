@@ -33,11 +33,74 @@ function corsHeaders(extra = {}) {
   };
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
-    headers: corsHeaders({ "content-type": "application/json; charset=utf-8" }),
+    headers: corsHeaders({ "content-type": "application/json; charset=utf-8", ...extraHeaders }),
   });
+}
+
+function parseCookie(request, name) {
+  const raw = request.headers.get("cookie") || "";
+  if (!raw) return "";
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return "";
+}
+
+async function sha256Hex(input) {
+  const data = new TextEncoder().encode(input);
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function passkeySessionCookieValue(cfg) {
+  if (!cfg.supabaseSecretKey) return "";
+  const digest = await sha256Hex(`ataverse:passkey:${cfg.supabaseUrl}:${cfg.supabaseSecretKey}`);
+  return `passkey:${digest}`;
+}
+
+function buildSessionCookie(value, maxAgeSeconds = 604800) {
+  return `ataverse_session=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+}
+
+async function resolveAppSession(request, cfg) {
+  const bearer = extractBearerToken(request);
+  const cookieVal = parseCookie(request, "ataverse_session");
+  if (cookieVal && cookieVal.startsWith("passkey:") && cfg.supabaseSecretKey) {
+    const expected = await passkeySessionCookieValue(cfg);
+    if (cookieVal === expected) {
+      return {
+        authenticated: true,
+        mode: "passkey",
+        user: {
+          user_id: "ataverse-owner",
+          google_sub: "ataverse-owner",
+          email: "owner@ataverse.local",
+          display_name: "ATAVERSE Owner",
+          avatar_url: "",
+          provider: "passkey",
+          verified_by: "instance_passkey",
+        },
+      };
+    }
+  }
+  const token = bearer || (cookieVal && !cookieVal.startsWith("passkey:") ? cookieVal : "");
+  if (token) {
+    const user = await verifySupabaseUser(token, cfg);
+    if (user) {
+      return { authenticated: true, mode: "supabase", user };
+    }
+  }
+  return { authenticated: false, mode: null, user: null };
 }
 
 function extractBearerToken(request) {
@@ -208,6 +271,75 @@ export default {
         const redirectTo = url.searchParams.get("redirect_to") || `${url.origin}/`;
         const target = `${cfg.supabaseUrl}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(redirectTo)}`;
         return Response.redirect(target, 302);
+      }
+
+      // AppAuthGate session & backend status
+      if (request.method === "GET" && path === "/api/settings/status") {
+        const session = await resolveAppSession(request, cfg);
+        return json({
+          backend: {
+            reachable: true,
+            service: "ataverse-cloud",
+            persistence: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
+          },
+          authentication: {
+            authenticated: session.authenticated,
+            supabaseUrl: cfg.supabaseUrl,
+            googleEnabled: Boolean(cfg.supabaseUrl),
+            user: session.user,
+            mode: session.mode,
+          },
+        });
+      }
+
+      // AppAuthGate Supabase OAuth token exchange -> persistent session cookie
+      if (request.method === "POST" && path === "/api/settings/auth/supabase") {
+        const body = await request.json().catch(() => ({}));
+        const accessToken = (body.accessToken || body.access_token || "").trim();
+        if (!accessToken) {
+          return json({ authenticated: false, error: "Missing Supabase access token." }, 400);
+        }
+        const user = await verifySupabaseUser(accessToken, cfg);
+        if (!user) {
+          return json({ authenticated: false, error: "Google sign-in could not be verified with Supabase." }, 401);
+        }
+        return json(
+          { authenticated: true, user },
+          200,
+          { "set-cookie": buildSessionCookie(accessToken, 604800) }
+        );
+      }
+
+      // AppAuthGate instance passkey unlock (matches ATAVERSE_SUPABASE_SECRET)
+      if (request.method === "POST" && path === "/api/settings/auth/unlock") {
+        const body = await request.json().catch(() => ({}));
+        const passkey = typeof body.passkey === "string" ? body.passkey.trim() : "";
+        if (!cfg.supabaseSecretKey) {
+          return json({ authenticated: false, error: "Instance passkey is not configured on this Worker." }, 503);
+        }
+        if (!passkey || passkey !== cfg.supabaseSecretKey) {
+          return json({ authenticated: false, error: "Invalid instance passkey. Use Continue with Google or enter the configured ATAVERSE_SUPABASE_SECRET." }, 401);
+        }
+        const cookieVal = await passkeySessionCookieValue(cfg);
+        return json(
+          { authenticated: true },
+          200,
+          { "set-cookie": buildSessionCookie(cookieVal, 604800) }
+        );
+      }
+
+      // AppAuthGate preview bootstrap (disabled in production)
+      if (request.method === "POST" && path === "/api/settings/auth/preview") {
+        return json({ authenticated: false }, 200);
+      }
+
+      // AppAuthGate logout -> clear session cookie
+      if (request.method === "POST" && path === "/api/settings/auth/logout") {
+        return json(
+          { authenticated: false },
+          200,
+          { "set-cookie": buildSessionCookie("", 0) }
+        );
       }
 
       // Health & contract status
