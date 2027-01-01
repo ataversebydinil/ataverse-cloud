@@ -19,11 +19,81 @@ const VOLATILE_KEYS = new Set([
   'timestamp', 'now_ms', 'nonce', 'request_id', 'run_id', 'trace_id', 'correlation_id',
 ]);
 
-// Ephemeral isolate store (backed by Supabase PostgREST when configured in env)
+// Isolate-local store synchronized with Cloudflare Cache API for cross-isolate durability
 const memWorkflows = new Map();
 const memRuns = [];
 const memFragments = new Map();
 const memSessionBrain = new Map();
+
+function getEdgeCache() {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.default) return caches.default;
+  } catch { /* non-Workers runtime */ }
+  return null;
+}
+
+function ownerCacheKey(ownerId) {
+  return new Request(`https://ataverse-internal.local/mcp-state/v1/${encodeURIComponent(ownerId || 'owner_default')}`);
+}
+
+async function hydrateOwnerState(ownerId) {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const res = await cache.match(ownerCacheKey(ownerId));
+    if (!res || !res.ok) return;
+    const snap = await res.json();
+    if (!snap || typeof snap !== 'object') return;
+    if (Array.isArray(snap.workflows)) {
+      for (const wf of snap.workflows) {
+        if (!wf?.workflowId) continue;
+        const cur = memWorkflows.get(wf.workflowId);
+        if (!cur || (wf.updatedAtMs || 0) > (cur.updatedAtMs || 0)) memWorkflows.set(wf.workflowId, wf);
+      }
+    }
+    if (Array.isArray(snap.runs)) {
+      const existingById = new Map(memRuns.map((r, i) => [r.runId, i]));
+      for (const r of snap.runs) {
+        if (!r?.runId) continue;
+        const idx = existingById.get(r.runId);
+        if (idx === undefined) {
+          memRuns.push(r);
+          existingById.set(r.runId, memRuns.length - 1);
+        } else if ((r.finishedAtMs || 0) >= (memRuns[idx].finishedAtMs || 0)) {
+          memRuns[idx] = r;
+        }
+      }
+    }
+    if (Array.isArray(snap.fragments)) {
+      for (const f of snap.fragments) {
+        if (!f?.fragmentId) continue;
+        const key = `${ownerId}:${f.fragmentId}`;
+        if (!memFragments.has(key)) memFragments.set(key, f);
+      }
+    }
+    if (typeof snap.workingBrainId === 'string' && snap.workingBrainId && !memSessionBrain.has(ownerId)) {
+      memSessionBrain.set(ownerId, snap.workingBrainId);
+    }
+  } catch { /* ignore cache hydration errors */ }
+}
+
+async function persistOwnerState(ownerId) {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const workflows = [...memWorkflows.values()].filter((w) => w.ownerId === ownerId).slice(-100);
+    const runs = memRuns.filter((r) => r.ownerId === ownerId).slice(-100);
+    const fragments = [...memFragments.values()].filter((f) => f.ownerId === ownerId).slice(-100);
+    const workingBrainId = memSessionBrain.get(ownerId) || null;
+    await cache.put(
+      ownerCacheKey(ownerId),
+      new Response(JSON.stringify({ workflows, runs, fragments, workingBrainId, savedAtMs: Date.now() }), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=2592000' },
+      })
+    );
+  } catch { /* ignore cache write errors */ }
+}
 
 export const WORKFLOW_OPERATIONS = [
   'operations.list', 'discover', 'nodes', 'compose', 'compose_from_intent',
@@ -90,14 +160,45 @@ export const MCP_TOOLS = [
   },
 ];
 
-function fnv1a(str) {
+function fnv1aHex(str) {
   let h = 0xcbf29ce484222325n;
   const prime = 0x100000001b3n;
   for (let i = 0; i < str.length; i++) {
     h ^= BigInt(str.charCodeAt(i) & 0xff);
     h = (h * prime) & 0xffffffffffffffffn;
   }
-  return `frag_sig_${h.toString(16)}`;
+  return h.toString(16);
+}
+
+function normalizeNode(n, idx) {
+  const nodeKind = String(n?.nodeKind || n?.node_kind || '').trim();
+  const catalogMatch = nodeKind ? CAPABILITY_NODES.find((c) => c.nodeKind.toLowerCase() === nodeKind.toLowerCase()) : null;
+  const inferredCategory = n?.category || catalogMatch?.category || (nodeKind.includes('.') ? nodeKind.split('.')[0] : 'techne');
+  const inferredOp = n?.operation || n?.config?.operation || catalogMatch?.operations?.[0] || n?.kind || 'step';
+  return {
+    id: String(n?.id || `n${idx + 1}`),
+    category: String(inferredCategory).toLowerCase(),
+    kind: String(n?.kind || 'module_adapter').toLowerCase(),
+    ...(nodeKind ? { nodeKind } : {}),
+    operation: String(inferredOp).toLowerCase(),
+    config: (n?.config && typeof n.config === 'object') ? { ...n.config } : {},
+  };
+}
+
+function normalizeDefinition(raw) {
+  if (!raw || typeof raw !== 'object') return { name: 'Untitled Workflow', nodes: [], edges: [] };
+  const rawNodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const rawEdges = Array.isArray(raw.edges) ? raw.edges : [];
+  return {
+    name: String(raw.name || 'Untitled Workflow'),
+    nodes: rawNodes.map((n, idx) => normalizeNode(n, idx)),
+    edges: rawEdges.map((e) => ({
+      from: String(e?.from || ''),
+      to: String(e?.to || ''),
+      fromPort: String(e?.fromPort || e?.from_port || 'out'),
+      toPort: String(e?.toPort || e?.to_port || 'in'),
+    })),
+  };
 }
 
 function sanitizeConfig(cfg = {}) {
@@ -176,8 +277,10 @@ function canonicalizeSubgraph(def, subsetIndices) {
     nodes: nodes.map((n) => ({ c: n.category, k: n.kind, o: n.operation, cfg: n.config })),
     edges,
   });
+  const hex = fnv1aHex(canonStr);
   return {
-    canonicalSignature: fnv1a(canonStr),
+    canonicalSignature: `sig_${hex}`,
+    hashHex: hex,
     nodes: nodes.map(({ category, kind, operation, config }) => ({ category, kind, operation, config })),
     edges,
   };
@@ -243,11 +346,11 @@ function mineRecurringFragments(ownerId, nowMs = Date.now(), cfg = {}) {
     const ops = b.template.nodes.map((x) => x.operation).join(' -> ');
     const successRatio = b.succeeded / b.runIds.size;
     const frag = {
-      fragmentId: `frag_${sig}`,
+      fragmentId: `frag_${b.template.hashHex}`,
       ownerId,
       canonicalSignature: sig,
       lifecycle: 'active',
-      template: b.template,
+      template: { canonicalSignature: sig, nodes: b.template.nodes, edges: b.template.edges },
       metadata: { name: `Recurring Fragment: ${ops}`, description: `Learned from ${b.runIds.size} runs across ${b.workflowIds.size} workflows.`, indraMetadataOnly: true },
       stats: {
         distinctRunSupport: b.runIds.size,
