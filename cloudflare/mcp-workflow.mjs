@@ -19,11 +19,81 @@ const VOLATILE_KEYS = new Set([
   'timestamp', 'now_ms', 'nonce', 'request_id', 'run_id', 'trace_id', 'correlation_id',
 ]);
 
-// Ephemeral isolate store (backed by Supabase PostgREST when configured in env)
+// Isolate-local store synchronized with Cloudflare Cache API for cross-isolate durability
 const memWorkflows = new Map();
 const memRuns = [];
 const memFragments = new Map();
 const memSessionBrain = new Map();
+
+function getEdgeCache() {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.default) return caches.default;
+  } catch { /* non-Workers runtime */ }
+  return null;
+}
+
+function ownerCacheKey(ownerId) {
+  return new Request(`https://ataverse-internal.local/mcp-state/v1/${encodeURIComponent(ownerId || 'owner_default')}`);
+}
+
+async function hydrateOwnerState(ownerId) {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const res = await cache.match(ownerCacheKey(ownerId));
+    if (!res || !res.ok) return;
+    const snap = await res.json();
+    if (!snap || typeof snap !== 'object') return;
+    if (Array.isArray(snap.workflows)) {
+      for (const wf of snap.workflows) {
+        if (!wf?.workflowId) continue;
+        const cur = memWorkflows.get(wf.workflowId);
+        if (!cur || (wf.updatedAtMs || 0) > (cur.updatedAtMs || 0)) memWorkflows.set(wf.workflowId, wf);
+      }
+    }
+    if (Array.isArray(snap.runs)) {
+      const existingById = new Map(memRuns.map((r, i) => [r.runId, i]));
+      for (const r of snap.runs) {
+        if (!r?.runId) continue;
+        const idx = existingById.get(r.runId);
+        if (idx === undefined) {
+          memRuns.push(r);
+          existingById.set(r.runId, memRuns.length - 1);
+        } else if ((r.finishedAtMs || 0) >= (memRuns[idx].finishedAtMs || 0)) {
+          memRuns[idx] = r;
+        }
+      }
+    }
+    if (Array.isArray(snap.fragments)) {
+      for (const f of snap.fragments) {
+        if (!f?.fragmentId) continue;
+        const key = `${ownerId}:${f.fragmentId}`;
+        if (!memFragments.has(key)) memFragments.set(key, f);
+      }
+    }
+    if (typeof snap.workingBrainId === 'string' && snap.workingBrainId && !memSessionBrain.has(ownerId)) {
+      memSessionBrain.set(ownerId, snap.workingBrainId);
+    }
+  } catch { /* ignore cache hydration errors */ }
+}
+
+async function persistOwnerState(ownerId) {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const workflows = [...memWorkflows.values()].filter((w) => w.ownerId === ownerId).slice(-100);
+    const runs = memRuns.filter((r) => r.ownerId === ownerId).slice(-100);
+    const fragments = [...memFragments.values()].filter((f) => f.ownerId === ownerId).slice(-100);
+    const workingBrainId = memSessionBrain.get(ownerId) || null;
+    await cache.put(
+      ownerCacheKey(ownerId),
+      new Response(JSON.stringify({ workflows, runs, fragments, workingBrainId, savedAtMs: Date.now() }), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=2592000' },
+      })
+    );
+  } catch { /* ignore cache write errors */ }
+}
 
 export const WORKFLOW_OPERATIONS = [
   'operations.list', 'discover', 'nodes', 'compose', 'compose_from_intent',
@@ -90,14 +160,45 @@ export const MCP_TOOLS = [
   },
 ];
 
-function fnv1a(str) {
+function fnv1aHex(str) {
   let h = 0xcbf29ce484222325n;
   const prime = 0x100000001b3n;
   for (let i = 0; i < str.length; i++) {
     h ^= BigInt(str.charCodeAt(i) & 0xff);
     h = (h * prime) & 0xffffffffffffffffn;
   }
-  return `frag_sig_${h.toString(16)}`;
+  return h.toString(16);
+}
+
+function normalizeNode(n, idx) {
+  const nodeKind = String(n?.nodeKind || n?.node_kind || '').trim();
+  const catalogMatch = nodeKind ? CAPABILITY_NODES.find((c) => c.nodeKind.toLowerCase() === nodeKind.toLowerCase()) : null;
+  const inferredCategory = n?.category || catalogMatch?.category || (nodeKind.includes('.') ? nodeKind.split('.')[0] : 'techne');
+  const inferredOp = n?.operation || n?.config?.operation || catalogMatch?.operations?.[0] || n?.kind || 'step';
+  return {
+    id: String(n?.id || `n${idx + 1}`),
+    category: String(inferredCategory).toLowerCase(),
+    kind: String(n?.kind || 'module_adapter').toLowerCase(),
+    ...(nodeKind ? { nodeKind } : {}),
+    operation: String(inferredOp).toLowerCase(),
+    config: (n?.config && typeof n.config === 'object') ? { ...n.config } : {},
+  };
+}
+
+function normalizeDefinition(raw) {
+  if (!raw || typeof raw !== 'object') return { name: 'Untitled Workflow', nodes: [], edges: [] };
+  const rawNodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const rawEdges = Array.isArray(raw.edges) ? raw.edges : [];
+  return {
+    name: String(raw.name || 'Untitled Workflow'),
+    nodes: rawNodes.map((n, idx) => normalizeNode(n, idx)),
+    edges: rawEdges.map((e) => ({
+      from: String(e?.from || ''),
+      to: String(e?.to || ''),
+      fromPort: String(e?.fromPort || e?.from_port || 'out'),
+      toPort: String(e?.toPort || e?.to_port || 'in'),
+    })),
+  };
 }
 
 function sanitizeConfig(cfg = {}) {
@@ -176,8 +277,10 @@ function canonicalizeSubgraph(def, subsetIndices) {
     nodes: nodes.map((n) => ({ c: n.category, k: n.kind, o: n.operation, cfg: n.config })),
     edges,
   });
+  const hex = fnv1aHex(canonStr);
   return {
-    canonicalSignature: fnv1a(canonStr),
+    canonicalSignature: `sig_${hex}`,
+    hashHex: hex,
     nodes: nodes.map(({ category, kind, operation, config }) => ({ category, kind, operation, config })),
     edges,
   };
@@ -243,11 +346,11 @@ function mineRecurringFragments(ownerId, nowMs = Date.now(), cfg = {}) {
     const ops = b.template.nodes.map((x) => x.operation).join(' -> ');
     const successRatio = b.succeeded / b.runIds.size;
     const frag = {
-      fragmentId: `frag_${sig}`,
+      fragmentId: `frag_${b.template.hashHex}`,
       ownerId,
       canonicalSignature: sig,
       lifecycle: 'active',
-      template: b.template,
+      template: { canonicalSignature: sig, nodes: b.template.nodes, edges: b.template.edges },
       metadata: { name: `Recurring Fragment: ${ops}`, description: `Learned from ${b.runIds.size} runs across ${b.workflowIds.size} workflows.`, indraMetadataOnly: true },
       stats: {
         distinctRunSupport: b.runIds.size,
@@ -267,6 +370,61 @@ function mineRecurringFragments(ownerId, nowMs = Date.now(), cfg = {}) {
   return fragments.sort((a, b) => (b.stats.recencyWeightedSupport - a.stats.recencyWeightedSupport) || a.canonicalSignature.localeCompare(b.canonicalSignature));
 }
 
+function buildIntentNodes(intentText) {
+  const lower = String(intentText || '').toLowerCase();
+  const steps = [];
+  const pushStep = (category, nodeKind, operation, config = {}) => {
+    if (steps.some((s) => s.nodeKind === nodeKind && s.operation === operation)) return;
+    steps.push({ category, nodeKind, kind: 'module_adapter', operation, config });
+  };
+
+  if (/\b(storage|file|files|read|write|doc|document|hydra|bucket|load)\b/.test(lower)) {
+    const op = /\b(write|save|store|upload)\b/.test(lower) ? 'write' : /\b(list)\b/.test(lower) ? 'list' : 'read';
+    pushStep('hydra', 'hydra.storage', op, {});
+  }
+  if (/\b(remote|mac|macos|linux|android|ios|device|desktop|local|os)\b/.test(lower)) {
+    const op = /\b(automate|automation|click|ui)\b/.test(lower) ? 'os_automation' : 'local_execute';
+    pushStep('remote', 'remote.device', op, {});
+  }
+  if (/\b(build|compile|test|job|compute|ferna|klev|karma|run)\b/.test(lower)) {
+    const op = /\b(decompose|klev)\b/.test(lower) ? 'klev_decompose' : 'run_job';
+    pushStep('ferna', 'ferna.compute', op, {});
+  }
+  if (/\b(deploy|release|publish|worker|cloudflare|terra|ship)\b/.test(lower)) {
+    const op = /\b(status|check|verify|inspect)\b/.test(lower) && !/\b(deploy|release|publish|ship)\b/.test(lower) ? 'inspect_status' : 'deploy';
+    pushStep('terra', 'terra.deploy', op, {});
+  }
+  if (/\b(decide|classify|route|triage|indra)\b/.test(lower)) {
+    pushStep('indra', 'indra.decisions', 'decide', {});
+  }
+  if (/\b(search|find|lookup|query|brain|neura|context)\b/.test(lower)) {
+    pushStep('neura', 'neura.working_brain', 'search', { mode: 'semantic' });
+  }
+  if (/\b(analyse|analyze|audit|inspect|review|health)\b/.test(lower)) {
+    pushStep('neura', 'neura.working_brain', 'analyse', {});
+  }
+  if (/\b(summarise|summarize|summary|report|digest)\b/.test(lower)) {
+    pushStep('neura', 'neura.working_brain', 'summarise', {});
+  }
+  if (/\b(email|mail|chat|notify|message|approval|approve|agora)\b/.test(lower)) {
+    const op = /\b(approval|approve)\b/.test(lower) ? 'request_approval' : /\b(email|mail)\b/.test(lower) ? 'send_email' : 'post_chat';
+    pushStep('agora', 'agora.message', op, {});
+  }
+
+  if (steps.length === 0) {
+    pushStep('neura', 'neura.working_brain', 'search', { mode: 'semantic' });
+    pushStep('neura', 'neura.working_brain', 'analyse', {});
+    pushStep('neura', 'neura.working_brain', 'summarise', {});
+  }
+
+  const nodes = steps.map((s, idx) => ({ id: `n${idx + 1}`, ...s }));
+  const edges = [];
+  for (let i = 0; i < nodes.length - 1; i++) {
+    edges.push({ from: nodes[i].id, to: nodes[i + 1].id, fromPort: 'out', toPort: 'in' });
+  }
+  return { nodes, edges };
+}
+
 async function composeFromIntent(intent, env) {
   let decisionMeta = { provider: 'google_decisions', model: 'gemini-decision-2', endpoint: GOOGLE_DECISIONS_URL, mode: 'deterministic_fallback' };
   const apiKey = env?.GOOGLE_AI_API_KEY || env?.GEMINI_API_KEY || '';
@@ -278,23 +436,17 @@ async function composeFromIntent(intent, env) {
         body: JSON.stringify({
           model: 'gemini-decision-2',
           context: `Compose an acyclic Ataverse Techne workflow for intent: ${intent}`,
-          questions: [{ id: 'pattern', choice: { options: ['search_analyse_summarise', 'remote_execute', 'deploy_and_verify'] } }],
+          questions: [{ id: 'pattern', choice: { options: ['search_analyse_summarise', 'storage_compute_summarise', 'remote_execute', 'deploy_and_verify'] } }],
         }),
       });
       if (resp.ok) decisionMeta = { ...decisionMeta, mode: 'google_decisions_live', response: await resp.json() };
     } catch { /* fallback to deterministic composition */ }
   }
+  const { nodes, edges } = buildIntentNodes(intent);
   const definition = {
     name: `Workflow: ${String(intent || 'Untitled').slice(0, 64)}`,
-    nodes: [
-      { id: 'n1', category: 'neura', kind: 'module_adapter', operation: 'search', config: { mode: 'semantic' } },
-      { id: 'n2', category: 'neura', kind: 'module_adapter', operation: 'analyse', config: {} },
-      { id: 'n3', category: 'neura', kind: 'module_adapter', operation: 'summarise', config: {} },
-    ],
-    edges: [
-      { from: 'n1', to: 'n2', fromPort: 'out', toPort: 'in' },
-      { from: 'n2', to: 'n3', fromPort: 'out', toPort: 'in' },
-    ],
+    nodes,
+    edges,
   };
   return { ok: true, status: 'draft', orchestrator: 'techne', decisionRouter: 'indra', decisionMeta, definition, validation: validateWorkflowDag(definition) };
 }
@@ -303,61 +455,259 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
   const op = String(operation || '').trim().toLowerCase();
   const ownerId = ctx.ownerId || 'owner_default';
   const nowMs = Date.now();
-  if (op === 'operations.list') return { ok: true, operations: WORKFLOW_OPERATIONS, architecture: 'atax-workflow-first-v1' };
-  if (op === 'discover' || op === 'nodes') {
-    const q = String(input.query || '').toLowerCase();
-    const nodes = q ? CAPABILITY_NODES.filter((n) => JSON.stringify(n).toLowerCase().includes(q)) : CAPABILITY_NODES;
-    return { ok: true, nodes, executionBackplane: ['klev', 'mycelium', 'karma', 'gravity'], directRemoteProtocol: 'ataverse.remote.direct-mcp.v1' };
+  await hydrateOwnerState(ownerId);
+
+  if (op === 'operations.list') {
+    return { ok: true, operations: WORKFLOW_OPERATIONS, architecture: 'atax-workflow-first-v1' };
   }
-  if (op === 'compose' || op === 'compose_from_intent') return composeFromIntent(input.intent || input.goal || '', env);
-  if (op === 'validate') return { ok: true, ...validateWorkflowDag(input.definition || input) };
-  if (op === 'save' || op === 'edit') {
+
+  if (op === 'discover' || op === 'nodes') {
+    const cat = String(input.category || '').trim().toLowerCase();
+    const q = String(input.query || '').trim().toLowerCase();
+    let nodes = CAPABILITY_NODES;
+    if (cat && cat !== 'all') {
+      nodes = nodes.filter((n) => n.category.toLowerCase() === cat);
+    }
+    if (q) {
+      nodes = nodes.filter((n) => JSON.stringify(n).toLowerCase().includes(q));
+    }
+    return {
+      ok: true,
+      count: nodes.length,
+      nodes,
+      executionBackplane: ['klev', 'mycelium', 'karma', 'gravity'],
+      directRemoteProtocol: 'ataverse.remote.direct-mcp.v1',
+    };
+  }
+
+  if (op === 'compose') {
+    const explicit = input.definition || (Array.isArray(input.nodes) ? input : null);
+    if (explicit && Array.isArray(explicit.nodes) && explicit.nodes.length > 0) {
+      const definition = normalizeDefinition(explicit);
+      const validation = validateWorkflowDag(definition);
+      return {
+        ok: validation.valid,
+        status: 'draft',
+        orchestrator: 'techne',
+        mode: 'explicit_graph',
+        definition,
+        validation,
+      };
+    }
+    return composeFromIntent(input.intent || input.goal || input.name || '', env);
+  }
+
+  if (op === 'compose_from_intent') {
+    return composeFromIntent(input.intent || input.goal || '', env);
+  }
+
+  if (op === 'validate') {
     const def = input.definition || input;
+    return { ok: true, ...validateWorkflowDag(def) };
+  }
+
+  if (op === 'save' || op === 'edit') {
+    const rawDef = input.definition || input;
+    const def = normalizeDefinition({
+      ...rawDef,
+      name: input.name || rawDef?.name || 'Untitled Workflow',
+    });
     const val = validateWorkflowDag(def);
     if (!val.valid) return { ok: false, error: 'WORKFLOW_VALIDATION_FAILED', errors: val.errors };
-    const id = input.workflow_id || `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = input.workflow_id || input.workflowId || `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const prev = memWorkflows.get(id);
-    const rec = { workflowId: id, ownerId, revision: prev ? prev.revision + 1 : 1, definition: def, updatedAtMs: nowMs };
+    const rec = {
+      workflowId: id,
+      ownerId,
+      name: def.name,
+      revision: prev ? prev.revision + 1 : 1,
+      definition: def,
+      updatedAtMs: nowMs,
+    };
     memWorkflows.set(id, rec);
+    await persistOwnerState(ownerId);
     return { ok: true, ...rec };
   }
+
+  if (op === 'search') {
+    const q = String(input.query || '').trim().toLowerCase();
+    const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 200);
+    const workflows = [...memWorkflows.values()]
+      .filter((w) => w.ownerId === ownerId && (!q || JSON.stringify(w).toLowerCase().includes(q)))
+      .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+      .slice(0, limit);
+    return { ok: true, count: workflows.length, workflows };
+  }
+
+  if (op === 'suggest_handle') {
+    const targetNodeId = String(input.node_id || input.nodeId || '').trim();
+    const direction = String(input.handle_direction || input.handleDirection || 'output').toLowerCase();
+    const q = String(input.query || '').trim().toLowerCase();
+    const wfId = input.workflow_id || input.workflowId || '';
+    const wf = wfId ? memWorkflows.get(wfId) : null;
+    const def = input.definition || wf?.definition || null;
+
+    const compatibleExistingNodes = [];
+    if (def && Array.isArray(def.nodes) && targetNodeId) {
+      for (const candidate of def.nodes) {
+        if (!candidate?.id || candidate.id === targetNodeId) continue;
+        const proposedEdge = direction === 'input'
+          ? { from: candidate.id, to: targetNodeId, fromPort: 'out', toPort: 'in' }
+          : { from: targetNodeId, to: candidate.id, fromPort: 'out', toPort: 'in' };
+        const check = validateWorkflowDag({
+          nodes: def.nodes,
+          edges: [...(def.edges || []), proposedEdge],
+        });
+        if (check.acyclic) {
+          compatibleExistingNodes.push({
+            nodeId: candidate.id,
+            category: candidate.category || 'techne',
+            operation: candidate.operation || 'step',
+            port: direction === 'input' ? 'out' : 'in',
+          });
+        }
+      }
+    }
+
+    const catalogSuggestions = CAPABILITY_NODES
+      .filter((n) => !q || JSON.stringify(n).toLowerCase().includes(q))
+      .map((n) => ({
+        nodeKind: n.nodeKind,
+        category: n.category,
+        operations: n.operations,
+        connectPort: direction === 'input' ? (n.outputs[0] || 'out') : (n.inputs[0] || 'in'),
+      }));
+
+    return {
+      ok: true,
+      targetNodeId: targetNodeId || null,
+      handleDirection: direction,
+      compatibleExistingNodes,
+      catalogSuggestions,
+    };
+  }
   if (op === 'execute' || op === 'rerun' || op === 'resume') {
-    const wf = input.workflow_id ? memWorkflows.get(input.workflow_id) : null;
-    const def = input.definition || wf?.definition;
+    const prevRunId = input.run_id || input.runId || '';
+    const prevRun = prevRunId ? memRuns.find((r) => r.runId === prevRunId && r.ownerId === ownerId) : null;
+    const wfId = input.workflow_id || input.workflowId || prevRun?.workflowId || '';
+    const wf = wfId && wfId !== 'inline' ? memWorkflows.get(wfId) : null;
+    const rawDef = input.definition || prevRun?.definitionSnapshot || wf?.definition;
+    if ((op === 'rerun' || op === 'resume') && prevRunId && !prevRun && !rawDef) {
+      return { ok: false, error: 'RUN_NOT_FOUND' };
+    }
+    const def = normalizeDefinition(rawDef);
     const val = validateWorkflowDag(def);
     if (!val.valid) return { ok: false, error: 'WORKFLOW_VALIDATION_FAILED', errors: val.errors };
     const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const targetMode = input.execution_mode === 'remote_local' ? 'on_device_local' : 'cloud_distributed_klev_mycelium_karma_gravity';
     const run = {
-      runId, workflowId: wf?.workflowId || input.workflow_id || 'inline', ownerId,
-      status: 'completed', executionMode: targetMode,
+      runId,
+      workflowId: wf?.workflowId || (wfId || 'inline'),
+      parentRunId: prevRun?.runId || null,
+      trigger: op,
+      ownerId,
+      status: 'completed',
+      executionMode: targetMode,
       definitionSnapshot: structuredClone(def),
-      checkpoints: def.nodes.map((n, idx) => ({ step: idx + 1, nodeId: n.id, status: 'completed', timestampMs: nowMs })),
-      startedAtMs: nowMs, finishedAtMs: nowMs,
+      checkpoints: def.nodes.map((n, idx) => ({
+        step: idx + 1,
+        nodeId: n.id,
+        category: n.category,
+        operation: n.operation,
+        status: 'completed',
+        timestampMs: nowMs,
+      })),
+      startedAtMs: nowMs,
+      finishedAtMs: nowMs,
     };
     memRuns.push(run);
-    return { ok: true, runId, workflowId: run.workflowId, status: run.status, executionMode: targetMode, checkpointCount: run.checkpoints.length };
+    await persistOwnerState(ownerId);
+    return {
+      ok: true,
+      runId,
+      workflowId: run.workflowId,
+      parentRunId: run.parentRunId,
+      trigger: op,
+      status: run.status,
+      executionMode: targetMode,
+      checkpointCount: run.checkpoints.length,
+    };
   }
-  if (op === 'inspect' || op === 'checkpoint') {
-    const run = memRuns.find((r) => r.runId === input.run_id && r.ownerId === ownerId);
+
+  if (op === 'cancel') {
+    const runId = input.run_id || input.runId || '';
+    const run = memRuns.find((r) => r.runId === runId && r.ownerId === ownerId);
     if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
-    return { ok: true, run };
+    run.status = 'cancelled';
+    run.cancelledAtMs = nowMs;
+    run.finishedAtMs = run.finishedAtMs || nowMs;
+    await persistOwnerState(ownerId);
+    return { ok: true, runId: run.runId, status: run.status, cancelledAtMs: run.cancelledAtMs, run };
   }
+
+  if (op === 'inspect') {
+    const runId = input.run_id || input.runId || '';
+    const wfId = input.workflow_id || input.workflowId || '';
+    if (runId) {
+      const run = memRuns.find((r) => r.runId === runId && r.ownerId === ownerId);
+      if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
+      return { ok: true, run };
+    }
+    if (wfId) {
+      const workflow = memWorkflows.get(wfId);
+      if (!workflow || workflow.ownerId !== ownerId) return { ok: false, error: 'WORKFLOW_NOT_FOUND' };
+      const recentRuns = memRuns.filter((r) => r.workflowId === wfId && r.ownerId === ownerId).slice(-10);
+      return { ok: true, workflow, recentRuns };
+    }
+    return { ok: false, error: 'RUN_OR_WORKFLOW_ID_REQUIRED' };
+  }
+
+  if (op === 'checkpoint') {
+    const runId = input.run_id || input.runId || '';
+    const run = memRuns.find((r) => r.runId === runId && r.ownerId === ownerId);
+    if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
+    return {
+      ok: true,
+      runId: run.runId,
+      workflowId: run.workflowId,
+      status: run.status,
+      checkpointCount: (run.checkpoints || []).length,
+      checkpoints: run.checkpoints || [],
+    };
+  }
+
   if (op === 'history') {
-    const runs = memRuns.filter((r) => r.ownerId === ownerId).slice(-50);
+    const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 200);
+    const wfFilter = input.workflow_id || input.workflowId || '';
+    const runs = memRuns
+      .filter((r) => r.ownerId === ownerId && (!wfFilter || r.workflowId === wfFilter))
+      .slice(-limit);
     return { ok: true, count: runs.length, runs };
   }
+
   if (op === 'fragments.discover') {
     const fragments = mineRecurringFragments(ownerId, nowMs, input);
-    return { ok: true, windowDays: 30, count: fragments.length, fragments };
+    await persistOwnerState(ownerId);
+    return { ok: true, windowDays: Number(input.window_days ?? input.windowDays ?? 30) || 30, count: fragments.length, fragments };
   }
-  if (op === 'fragments.search' || op === 'fragments.inspect') {
-    const q = String(input.query || '').toLowerCase();
+
+  if (op === 'fragments.search') {
+    const q = String(input.query || '').trim().toLowerCase();
     const list = [...memFragments.values()].filter((f) => f.ownerId === ownerId && (!q || JSON.stringify(f).toLowerCase().includes(q)));
     return { ok: true, count: list.length, fragments: list };
   }
+
+  if (op === 'fragments.inspect') {
+    const fragId = input.fragment_id || input.fragmentId || '';
+    if (!fragId) return { ok: false, error: 'FRAGMENT_ID_REQUIRED' };
+    const frag = memFragments.get(`${ownerId}:${fragId}`);
+    if (!frag) return { ok: false, error: 'FRAGMENT_NOT_FOUND' };
+    return { ok: true, fragment: frag };
+  }
+
   if (op === 'fragments.instantiate') {
-    const frag = memFragments.get(`${ownerId}:${input.fragment_id}`);
+    const fragId = input.fragment_id || input.fragmentId || '';
+    const frag = memFragments.get(`${ownerId}:${fragId}`);
     if (!frag) return { ok: false, error: 'FRAGMENT_NOT_FOUND' };
     const def = {
       name: input.workflow_name || frag.metadata.name,
@@ -366,10 +716,11 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
     };
     return { ok: true, definition: def, validation: validateWorkflowDag(def) };
   }
+
   return { ok: false, error: `UNSUPPORTED_OPERATION:${op}` };
 }
 
-export async function handleMcpJsonRpc(request, env, originUrl) {
+export async function handleMcpJsonRpc(request, env, originUrl, options = {}) {
   const body = await request.json().catch(() => null);
   if (!body || body.jsonrpc !== '2.0') {
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' } }), { status: 400, headers: { 'content-type': 'application/json' } });
@@ -378,6 +729,7 @@ export async function handleMcpJsonRpc(request, env, originUrl) {
   const method = body.method;
   const params = body.params || {};
   const ownerId = request.headers.get('x-ataverse-owner-id') || 'owner_default';
+  const mcpUrl = options.mcpUrl || `${originUrl}/mcp`;
 
   if (method === 'initialize') {
     return new Response(JSON.stringify({
@@ -385,7 +737,9 @@ export async function handleMcpJsonRpc(request, env, originUrl) {
       result: {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'ataverse-cloud-mcp', version: '2.0.0' },
+        serverInfo: { name: 'ataverse-cloud', version: '2.0.0' },
+        main_url: originUrl,
+        mcp_url: mcpUrl,
       },
     }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
@@ -404,13 +758,25 @@ export async function handleMcpJsonRpc(request, env, originUrl) {
     } else if (toolName === 'ataverse_workflow_nodes') {
       payload = await handleWorkflowOperation('nodes', args, { ownerId }, env);
     } else if (toolName === 'ataverse_working_brain') {
-      if (args.action === 'bind' && args.working_brain_id) memSessionBrain.set(ownerId, args.working_brain_id);
+      await hydrateOwnerState(ownerId);
+      if (args.action === 'bind' && args.working_brain_id) {
+        memSessionBrain.set(ownerId, args.working_brain_id);
+        await persistOwnerState(ownerId);
+      }
       payload = { ok: true, ownerId, workingBrainId: memSessionBrain.get(ownerId) || null };
     } else if (toolName === 'ataverse_remote_connect') {
+      const remotes = typeof options.listAtaverseRemotes === 'function'
+        ? await options.listAtaverseRemotes().catch(() => [])
+        : [];
+      const onlineRemotes = remotes.filter((r) => r.online);
       payload = {
-        ok: true, protocol: 'ataverse.remote.direct-mcp.v1',
-        deviceId: args.device_id || null, platform: args.platform || 'auto',
+        ok: true,
+        protocol: 'ataverse.remote.direct-mcp.v1',
+        deviceId: args.device_id || null,
+        platform: args.platform || 'auto',
         brokerEndpoint: `${originUrl}/v1/remote/direct-connect`,
+        onlineCount: onlineRemotes.length,
+        remotes,
       };
     } else {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown MCP tool: ${toolName}` } }), { status: 200, headers: { 'content-type': 'application/json' } });
