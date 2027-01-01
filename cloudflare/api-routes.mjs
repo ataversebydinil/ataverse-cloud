@@ -84,6 +84,116 @@ async function sbRestSafe(cfg, sbRest, path, fallback = [], options = {}) {
 }
 
 const directRemoteRegistry = new Map();
+const REMOTE_HEARTBEAT_TTL_MS = 120_000;
+const APPROVALS_TABLE = "ataverse_remote_approvals";
+
+export function isAtaverseRemoteRecord(w) {
+  if (!w || typeof w !== "object") return false;
+  const rawId = w.worker_id || w.workerId || w.id || "";
+  const id = String(rawId).trim().toLowerCase();
+  if (rawId && directRemoteRegistry.has(rawId)) return true;
+  if (id.startsWith("ataverse")) return true;
+  const runtime = String(w.runtime || w.metadata?.runtime || "").toLowerCase();
+  if (runtime.includes("ataverse")) return true;
+  const product = String(w.metadata?.product || w.metadata?.app || w.product || "").toLowerCase();
+  if (product === "ataverse" || w.metadata?.ataverse === true) return true;
+  const protocols = asArray(w.metadata?.protocolVersions || w.protocolVersions);
+  if (protocols.some((p) => String(p || "").toLowerCase().includes("ataverse"))) return true;
+  const caps = Array.isArray(w.capabilities) ? w.capabilities : [];
+  if (caps.some((c) => String(c || "").toLowerCase().includes("ataverse"))) return true;
+  const hostname = String(w.hostname || w.device_label || w.deviceLabel || "").toLowerCase();
+  if (hostname.includes("ataverse")) return true;
+  return false;
+}
+
+export function isRemoteHeartbeatFresh(w, nowMs = Date.now()) {
+  if (!w || typeof w !== "object") return false;
+  if (w.online === false) return false;
+  const st = String(w.status || "").toLowerCase();
+  const cs = String(w.connection_state || w.connectionState || "").toLowerCase();
+  if (st === "offline" || st === "disconnected" || cs === "offline" || cs === "disconnected") return false;
+  const hbRaw = w.last_heartbeat_at || w.lastHeartbeatAt || "";
+  if (!hbRaw) return false;
+  const hbMs = Date.parse(hbRaw);
+  if (Number.isNaN(hbMs)) return false;
+  return (nowMs - hbMs) >= -60_000 && (nowMs - hbMs) <= REMOTE_HEARTBEAT_TTL_MS;
+}
+
+export function normalizeAtaverseWorker(w, nowMs = Date.now()) {
+  const online = isRemoteHeartbeatFresh(w, nowMs);
+  const id = w.worker_id || w.workerId || w.id || "worker";
+  return {
+    ...w,
+    worker_id: id,
+    workerId: id,
+    online,
+    status: online ? (w.status && w.status !== "offline" ? w.status : "online") : "offline",
+    connection_state: online ? "connected" : "offline",
+    last_heartbeat_at: w.last_heartbeat_at || w.lastHeartbeatAt || null,
+    lastHeartbeatAt: w.last_heartbeat_at || w.lastHeartbeatAt || null,
+  };
+}
+
+export async function listAtaverseRemotes({ cfg, sbRest, nowMs = Date.now() }) {
+  const rawWorkers = asArray(await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", []));
+  const merged = new Map();
+  for (const w of rawWorkers) {
+    if (!isAtaverseRemoteRecord(w)) continue;
+    const norm = normalizeAtaverseWorker(w, nowMs);
+    merged.set(norm.workerId, norm);
+  }
+  for (const [id, reg] of directRemoteRegistry.entries()) {
+    const existing = merged.get(id) || {};
+    const combined = normalizeAtaverseWorker({ ...existing, ...reg, worker_id: id, workerId: id }, nowMs);
+    merged.set(id, combined);
+  }
+  return Array.from(merged.values());
+}
+
+function mapApprovalToEnrollment(r, nowIso) {
+  return {
+    sessionId: r.request_id,
+    requestId: r.request_id,
+    request_id: r.request_id,
+    userCode: r.request_id,
+    workerId: r.device_label || r.request_id,
+    deviceName: r.device_label || r.email || "ATAVERSE Remote",
+    deviceLabel: r.device_label || "ataverse-remote",
+    device_label: r.device_label || "ataverse-remote",
+    platform: r.platform || "desktop",
+    email: r.email || "",
+    googleSub: r.google_sub || "",
+    displayName: r.display_name || r.email || "",
+    requestedScopes: asArray(r.requested_scopes),
+    approvedScopes: asArray(r.approved_scopes),
+    status: r.status || "pending",
+    createdAt: r.created_at || nowIso,
+    updatedAt: r.updated_at || r.created_at || nowIso,
+    source: APPROVALS_TABLE,
+  };
+}
+
+function mapApprovalToAgoraItem(r, nowIso) {
+  const device = r.device_label || r.email || r.request_id;
+  return {
+    id: r.request_id,
+    request_id: r.request_id,
+    owner_subject: "ataverse-owner",
+    action_type: "remote_device_approval",
+    title: `Approve ATAVERSE Remote: ${device}`,
+    description: `Remote approval request from ${r.email || r.google_sub || "unknown"} (${r.platform || "desktop"})`,
+    target_resource: device,
+    status: r.status || "pending",
+    requested_by: r.email || r.google_sub || "ataverse-remote",
+    reason: `Requested scopes: ${asArray(r.requested_scopes).join(", ") || "mcp:read, mcp:execute"}`,
+    created_at: r.created_at || nowIso,
+    updated_at: r.updated_at || r.created_at || nowIso,
+    decision_by: r.decided_by || null,
+    decision_note: r.decision_note || null,
+    source: APPROVALS_TABLE,
+    payload: r,
+  };
+}
 
 async function signDirectSessionToken(secret, payloadObj) {
   const payloadJson = JSON.stringify(payloadObj);
@@ -122,17 +232,16 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
 
   // --- Deployments ---
   if (method === "GET" && (path === "/api/atax-deployments" || path === "/api/atax-deployments/active")) {
-    const [releases, triggers, workers] = await Promise.all([
+    const [releases, triggers, workerList] = await Promise.all([
       sbRestSafe(cfg, sbRest, "atax_remote_releases?limit=50", []),
       sbRestSafe(cfg, sbRest, "atax_work_triggers?limit=25", []),
-      sbRestSafe(cfg, sbRest, "atax_local_workers?limit=50", []),
+      listAtaverseRemotes({ cfg, sbRest }),
     ]);
     const deployments = asArray(releases);
     const recentTriggers = asArray(triggers);
-    const workerList = asArray(workers);
     const fleetBalance = {
       totalWorkers: workerList.length,
-      onlineWorkers: workerList.filter((w) => w && w.online !== false && w.status !== "offline").length,
+      onlineWorkers: workerList.filter((w) => w.online).length,
       totalDeployments: deployments.length,
     };
     return json(
@@ -154,13 +263,10 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     });
   }
 
-  // --- Substrate: workers ---
+  // --- Substrate: workers (ATAVERSE remotes only, heartbeat TTL enforced) ---
   if (method === "GET" && path === "/api/substrate/workers") {
-    let rows = await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", null);
-    if (!Array.isArray(rows) || rows.length === 0) {
-      rows = await sbRestSafe(cfg, sbRest, "atax_workers?limit=100", []);
-    }
-    return json({ workers: asArray(rows) });
+    const workers = await listAtaverseRemotes({ cfg, sbRest });
+    return json({ workers, onlineCount: workers.filter((w) => w.online).length });
   }
 
   // --- Substrate: worksockets ---
@@ -312,11 +418,8 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
   }
 
   if (method === "GET" && path === "/api/substrate/remote-compute-environments") {
-    let workers = await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", null);
-    if (!Array.isArray(workers) || workers.length === 0) {
-      workers = await sbRestSafe(cfg, sbRest, "atax_workers?limit=100", []);
-    }
-    return json({ workers: asArray(workers) });
+    const workers = await listAtaverseRemotes({ cfg, sbRest });
+    return json({ workers, onlineCount: workers.filter((w) => w.online).length });
   }
 
   if (method === "GET" && path === "/api/substrate/remote-worker-messages") {
@@ -439,14 +542,24 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     });
   }
 
-  // --- Agora approvals ---
+  // --- Agora approvals (includes ATAVERSE remote device approval requests) ---
   if (method === "GET" && path === "/api/agora/approvals") {
     const statusFilter = url.searchParams.get("status") || "";
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 15, 1), 100);
     const q = statusFilter
       ? `agora_approval_requests?status=eq.${encodeURIComponent(statusFilter)}&order=created_at.desc&limit=${limit}`
       : `agora_approval_requests?order=created_at.desc&limit=${limit}`;
-    const approvals = asArray(await sbRestSafe(cfg, sbRest, q, []));
+    const rq = statusFilter
+      ? `${APPROVALS_TABLE}?status=eq.${encodeURIComponent(statusFilter)}&order=created_at.desc&limit=${limit}`
+      : `${APPROVALS_TABLE}?order=created_at.desc&limit=${limit}`;
+    const [agoraRows, remoteRows] = await Promise.all([
+      sbRestSafe(cfg, sbRest, q, []),
+      sbRestSafe(cfg, sbRest, rq, []),
+    ]);
+    const mappedRemotes = asArray(remoteRows).map((r) => mapApprovalToAgoraItem(r, nowIso));
+    const approvals = [...mappedRemotes, ...asArray(agoraRows)].sort(
+      (a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0)
+    );
     return json({ ok: true, approvals });
   }
 
@@ -454,6 +567,25 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
   if (agoraDecMatch && method === "POST") {
     const id = decodeSeg(agoraDecMatch[1]);
     const decision = agoraDecMatch[2];
+    const body = await request.json().catch(() => ({}));
+    if (id.startsWith("req_")) {
+      const nextStatus = decision === "confirm" ? "approved" : "denied";
+      const rows = await sbRestSafe(cfg, sbRest, `${APPROVALS_TABLE}?request_id=eq.${encodeURIComponent(id)}`, null, {
+        method: "PATCH",
+        body: {
+          status: nextStatus,
+          approved_scopes: nextStatus === "approved"
+            ? ["mcp:read", "mcp:execute", "mcp:direct", "agora:participant", "device:control"]
+            : [],
+          decided_by: body.decided_by || "ataverse-owner",
+          decision_note: body.note || body.decision_note || "",
+          updated_at: nowIso,
+        },
+        prefer: "return=representation",
+      });
+      const updated = Array.isArray(rows) && rows[0] ? mapApprovalToAgoraItem(rows[0], nowIso) : { id, status: nextStatus, updated_at: nowIso };
+      return json({ ok: true, approval: updated });
+    }
     const nextStatus = decision === "confirm" ? "executed" : "rejected";
     const rows = await sbRestSafe(cfg, sbRest, `agora_approval_requests?id=eq.${encodeURIComponent(id)}`, null, {
       method: "PATCH",
@@ -662,38 +794,112 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     return json({ ok: true, added: 0, skippedExisting: 0, invalid: 0 });
   }
 
-  // --- Settings: local-workers pairing & tokens ---
+  // --- Settings: local-workers pairing & tokens (backed by ataverse_remote_approvals + ATAVERSE remotes only) ---
   if (method === "GET" && path === "/api/local-workers/enroll/pending") {
-    return json({ ok: true, enrollments: [] });
+    const pendingRows = asArray(
+      await sbRestSafe(cfg, sbRest, `${APPROVALS_TABLE}?status=eq.pending&order=created_at.desc&limit=100`, [])
+    );
+    const enrollments = pendingRows.map((r) => mapApprovalToEnrollment(r, nowIso));
+    return json({ ok: true, count: enrollments.length, enrollments, requests: pendingRows });
   }
 
   if (method === "POST" && (path === "/api/local-workers/enroll/approve" || path === "/api/local-workers/enroll/deny")) {
     const body = await request.json().catch(() => ({}));
-    return json({ ok: true, workerId: body.workerId || body.userCode || body.sessionId || "remote" });
+    const requestId = String(body.request_id || body.requestId || body.sessionId || body.userCode || body.id || "").trim();
+    const isApprove = path.endsWith("/approve");
+    const status = isApprove ? "approved" : "denied";
+    let updated = null;
+    if (requestId) {
+      const rows = await sbRestSafe(cfg, sbRest, `${APPROVALS_TABLE}?request_id=eq.${encodeURIComponent(requestId)}`, null, {
+        method: "PATCH",
+        body: {
+          status,
+          approved_scopes: isApprove
+            ? (Array.isArray(body.approved_scopes) && body.approved_scopes.length > 0
+                ? body.approved_scopes
+                : ["mcp:read", "mcp:execute", "mcp:direct", "agora:participant", "device:control"])
+            : [],
+          decided_by: body.decided_by || "ataverse-owner",
+          decision_note: body.decision_note || "",
+          updated_at: nowIso,
+        },
+        prefer: "return=representation",
+      });
+      updated = Array.isArray(rows) && rows[0] ? rows[0] : null;
+    }
+    return json({
+      ok: true,
+      requestId: requestId || null,
+      status,
+      workerId: (updated && updated.device_label) || body.workerId || requestId || "remote",
+      request: updated,
+    });
   }
 
   if (method === "GET" && path === "/api/local-workers/tokens") {
-    const workers = asArray(await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", []));
-    const pairedDevices = workers.map((w) => ({
-      tokenId: w.token_id || null,
-      workerId: w.worker_id || w.id || "worker",
-      platform: w.platform || null,
-      deviceName: w.hostname || w.name || null,
-      approvedBy: w.approved_by || null,
-      revokedAt: w.revoked_at || null,
-      createdAt: w.created_at || null,
-      lastUsedAt: w.last_heartbeat_at || null,
-      online: w.online !== false && w.status !== "offline",
-      status: w.status || null,
-      lastHeartbeatAt: w.last_heartbeat_at || null,
-      hostname: w.hostname || null,
-      arch: w.arch || null,
-    }));
+    const [workers, approvedRows] = await Promise.all([
+      listAtaverseRemotes({ cfg, sbRest }),
+      sbRestSafe(cfg, sbRest, `${APPROVALS_TABLE}?status=eq.approved&order=updated_at.desc&limit=100`, []),
+    ]);
+    const byId = new Map();
+    for (const w of workers) {
+      byId.set(w.workerId, {
+        tokenId: w.token_id || null,
+        workerId: w.workerId,
+        platform: w.platform || null,
+        deviceName: w.hostname || w.name || w.workerId,
+        approvedBy: w.approved_by || null,
+        revokedAt: w.revoked_at || null,
+        createdAt: w.created_at || null,
+        lastUsedAt: w.lastHeartbeatAt || null,
+        online: w.online,
+        status: w.status,
+        lastHeartbeatAt: w.lastHeartbeatAt || null,
+        hostname: w.hostname || null,
+        arch: w.arch || null,
+      });
+    }
+    for (const r of asArray(approvedRows)) {
+      const wid = r.device_label || r.request_id;
+      if (!wid || byId.has(wid)) continue;
+      byId.set(wid, {
+        tokenId: r.request_id,
+        workerId: wid,
+        platform: r.platform || "desktop",
+        deviceName: r.device_label || r.email || wid,
+        approvedBy: r.decided_by || "ataverse-owner",
+        revokedAt: null,
+        createdAt: r.created_at || null,
+        lastUsedAt: r.updated_at || null,
+        online: false,
+        status: "offline",
+        lastHeartbeatAt: null,
+        hostname: r.device_label || wid,
+        arch: null,
+      });
+    }
+    const pairedDevices = Array.from(byId.values());
     return json({ ok: true, tokens: pairedDevices, pairedDevices });
   }
 
   if (method === "POST" && (path === "/api/local-workers/tokens/revoke" || path === "/api/local-workers/workers/remove")) {
-    return json({ ok: true });
+    const body = await request.json().catch(() => ({}));
+    const workerId = String(body.workerId || body.worker_id || "").trim();
+    const requestId = String(body.request_id || body.requestId || body.tokenId || "").trim();
+    if (workerId) {
+      directRemoteRegistry.delete(workerId);
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}`, null, {
+        method: "PATCH",
+        body: { status: "offline", connection_state: "disconnected", updated_at: nowIso },
+      });
+    }
+    if (requestId) {
+      await sbRestSafe(cfg, sbRest, `${APPROVALS_TABLE}?request_id=eq.${encodeURIComponent(requestId)}`, null, {
+        method: "PATCH",
+        body: { status: "revoked", approved_scopes: [], updated_at: nowIso },
+      });
+    }
+    return json({ ok: true, workerId: workerId || null, requestId: requestId || null });
   }
 
   // --- Settings: domain-space atax-github-account ---
@@ -782,14 +988,27 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       online: true,
       lastHeartbeatAt: nowIso,
     };
+    entry.metadata = {
+      ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}),
+      product: "ataverse",
+      runtime: entry.runtime,
+      protocolVersions: ["ataverse.remote.direct-mcp.v1"],
+    };
     directRemoteRegistry.set(workerId, entry);
-    await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}`, null, {
-      method: "PATCH",
+    await sbRestSafe(cfg, sbRest, "atax_local_workers", null, {
+      method: "POST",
+      prefer: "return=representation,resolution=merge-duplicates",
       body: {
+        worker_id: workerId,
         status: "online",
+        connection_state: "connected",
         last_heartbeat_at: nowIso,
+        updated_at: nowIso,
         platform: entry.platform,
         hostname: entry.hostname,
+        arch: entry.arch,
+        capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1"],
+        metadata: entry.metadata,
       },
     });
     return json({
@@ -822,35 +1041,26 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       body.workerId ||
       body.worker_id ||
       "";
-    const workers = asArray(await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", []));
-    const mergedMap = new Map();
-    for (const w of workers) {
-      const id = w && (w.worker_id || w.id);
-      if (!id) continue;
-      mergedMap.set(id, {
-        workerId: id,
-        platform: w.platform || null,
-        hostname: w.hostname || w.name || id,
-        arch: w.arch || null,
-        online: w.online !== false && w.status !== "offline",
-        status: w.status || "online",
-        lastHeartbeatAt: w.last_heartbeat_at || null,
-        directEndpointUrl: w.direct_endpoint_url || w.directEndpointUrl || null,
-        directWsUrl: w.direct_ws_url || w.directWsUrl || null,
-        localWorkflowExecution: true,
-        bypassesSupabaseLedger: true,
-        capabilities: w.capabilities || {
-          computerControl: true,
-          uiAutomation: true,
-          localWorkflowEngine: true,
-          localMcpServer: true,
-        },
-      });
-    }
-    for (const [id, reg] of directRemoteRegistry.entries()) {
-      mergedMap.set(id, { ...(mergedMap.get(id) || {}), ...reg, online: true });
-    }
-    const allRemotes = Array.from(mergedMap.values());
+    const ataverseWorkers = await listAtaverseRemotes({ cfg, sbRest });
+    const allRemotes = ataverseWorkers.map((w) => ({
+      workerId: w.workerId,
+      platform: w.platform || null,
+      hostname: w.hostname || w.name || w.workerId,
+      arch: w.arch || null,
+      online: w.online,
+      status: w.status,
+      lastHeartbeatAt: w.lastHeartbeatAt || null,
+      directEndpointUrl: w.direct_endpoint_url || w.directEndpointUrl || null,
+      directWsUrl: w.direct_ws_url || w.directWsUrl || null,
+      localWorkflowExecution: true,
+      bypassesSupabaseLedger: true,
+      capabilities: w.capabilities || {
+        computerControl: true,
+        uiAutomation: true,
+        localWorkflowEngine: true,
+        localMcpServer: true,
+      },
+    }));
     if (method === "GET" && !requestedWorkerId) {
       return json({
         ok: true,
