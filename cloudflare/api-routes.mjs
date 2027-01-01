@@ -257,10 +257,58 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
   }
 
   // --- Substrate: remote chat groups / compute envs / messages ---
+  // Main Cloud owner sees all chats & group chats.
+  // Remote participants (scope=remote / X-Ataverse-Remote-Role: participant) only see
+  // direct chats and group chats they are a participant of.
+  const isRemoteParticipantScope = (req, u) => {
+    const scope = (u.searchParams.get("scope") || req.headers.get("x-ataverse-remote-role") || "").toLowerCase();
+    return scope === "remote" || scope === "participant";
+  };
+  const groupMatchesParticipant = (g, pEmail, pWorker) => {
+    if (!g || typeof g !== "object") return false;
+    const norm = (v) => String(v || "").trim().toLowerCase();
+    const targetEmail = norm(pEmail);
+    const targetWorker = norm(pWorker);
+    const listFields = [
+      g.participant_emails,
+      g.participantEmails,
+      g.members,
+      g.participants,
+      g.worker_ids,
+      g.workerIds,
+      g.member_worker_ids,
+      g.memberWorkerIds,
+    ];
+    for (const arr of listFields) {
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (typeof item === "string") {
+          const val = norm(item);
+          if ((targetEmail && val === targetEmail) || (targetWorker && val === targetWorker)) return true;
+        } else if (item && typeof item === "object") {
+          const ie = norm(item.email || item.user_email);
+          const iw = norm(item.workerId || item.worker_id || item.id);
+          if ((targetEmail && ie === targetEmail) || (targetWorker && iw === targetWorker)) return true;
+        }
+      }
+    }
+    if (targetWorker && norm(g.worker_id || g.workerId) === targetWorker) return true;
+    if (targetEmail && norm(g.email || g.participant_email) === targetEmail) return true;
+    return false;
+  };
+
   if (method === "GET" && path === "/api/substrate/remote-chat-groups") {
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 500);
-    const groups = asArray(await sbRestSafe(cfg, sbRest, `atax_remote_chat_groups?limit=${limit}`, []));
-    return json({ groups });
+    const allGroups = asArray(await sbRestSafe(cfg, sbRest, `atax_remote_chat_groups?limit=${limit}`, []));
+    if (isRemoteParticipantScope(request, url)) {
+      const pEmail = url.searchParams.get("participantEmail") || request.headers.get("x-ataverse-participant-email") || "";
+      const pWorker = url.searchParams.get("participantWorkerId") || url.searchParams.get("workerId") || request.headers.get("x-ataverse-worker-id") || "";
+      const groups = (pEmail || pWorker)
+        ? allGroups.filter((g) => groupMatchesParticipant(g, pEmail, pWorker))
+        : [];
+      return json({ groups, visibilityScope: "remote_participant" });
+    }
+    return json({ groups: allGroups, visibilityScope: "main_cloud_owner" });
   }
 
   if (method === "GET" && path === "/api/substrate/remote-compute-environments") {
@@ -282,7 +330,26 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     if (!Array.isArray(messages)) {
       messages = await sbRestSafe(cfg, sbRest, `atax_remote_messages?limit=${limit}`, []);
     }
-    return json({ messages: asArray(messages) });
+    let out = asArray(messages);
+    if (isRemoteParticipantScope(request, url)) {
+      const pEmail = (url.searchParams.get("participantEmail") || request.headers.get("x-ataverse-participant-email") || "").trim().toLowerCase();
+      const pWorker = (url.searchParams.get("participantWorkerId") || workerId || request.headers.get("x-ataverse-worker-id") || "").trim().toLowerCase();
+      const allGroups = asArray(await sbRestSafe(cfg, sbRest, "atax_remote_chat_groups?limit=200", []));
+      const allowedGroupIds = new Set(
+        allGroups.filter((g) => groupMatchesParticipant(g, pEmail, pWorker)).map((g) => String(g.id || g.group_id || ""))
+      );
+      out = out.filter((m) => {
+        if (!m || typeof m !== "object") return false;
+        const gid = String(m.group_id || m.groupId || "");
+        if (gid) return allowedGroupIds.has(gid);
+        const mw = String(m.worker_id || m.workerId || "").trim().toLowerCase();
+        const se = String(m.sender_email || m.senderEmail || "").trim().toLowerCase();
+        const re = String(m.recipient_email || m.recipientEmail || "").trim().toLowerCase();
+        return (pWorker && mw === pWorker) || (pEmail && (se === pEmail || re === pEmail));
+      });
+      return json({ messages: out, visibilityScope: "remote_participant" });
+    }
+    return json({ messages: out, visibilityScope: "main_cloud_owner" });
   }
 
   // --- Substrate: NEURA Brains, Visions/Goals & Systems ---
@@ -827,14 +894,11 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     };
     const sessionToken = await signDirectSessionToken(cfg.passkeySecret || cfg.supabaseSecretKey, tokenPayload);
     const transport = target.directEndpointUrl
-      ? "direct_http"
+      ? (target.directEndpointUrl.includes(".trycloudflare.com") ? "direct_tunnel" : "direct_http")
       : target.directWsUrl
       ? "direct_ws"
-      : "cloud_rendezvous_tunnel";
-    const directEndpoint =
-      target.directEndpointUrl ||
-      target.directWsUrl ||
-      `${url.origin}/api/remote/direct-connect/${encodeURIComponent(target.workerId)}`;
+      : "unregistered_direct_endpoint";
+    const directEndpoint = target.directEndpointUrl || target.directWsUrl || null;
     return json({
       ok: true,
       protocol: "ataverse.remote.direct-mcp.v1",
@@ -843,6 +907,9 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       platform: target.platform,
       hostname: target.hostname,
       transport,
+      directProxy: false,
+      cloudInDataPath: false,
+      directConnectAvailable: Boolean(directEndpoint),
       directEndpoint,
       directEndpointUrl: target.directEndpointUrl,
       directWsUrl: target.directWsUrl,
