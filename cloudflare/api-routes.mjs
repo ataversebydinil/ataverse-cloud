@@ -1049,7 +1049,7 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     return json({ ok: true, path, items: [], data: {} });
   }
 
-  // --- Direct MCP-Client <-> ATAVERSE Remote Registration & Rendezvous ---
+  // --- Direct MCP-Client <-> ATAVERSE Remote Registration, Heartbeat & Power Commands ---
   if (
     method === "POST" &&
     (path === "/api/remote/register" || path === "/v1/remote/register" || path === "/api/local-workers/heartbeat")
@@ -1067,12 +1067,23 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       typeof (body.directWsUrl || body.direct_ws_url) === "string"
         ? String(body.directWsUrl || body.direct_ws_url).trim()
         : null;
+
+    // Preserve any queued pendingCommands already stored on this worker
+    const existingRows = asArray(
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}&limit=1`, [])
+    );
+    const existingRow = existingRows[0] || null;
+    const prevReg = directRemoteRegistry.get(workerId) || null;
+    const existingCommands = asArray(
+      existingRow?.metadata?.pendingCommands || prevReg?.metadata?.pendingCommands || []
+    );
+
     const entry = {
       workerId,
-      platform: String(body.platform || "linux").toLowerCase(),
-      hostname: body.hostname || body.deviceLabel || workerId,
-      arch: body.arch || null,
-      appVersion: body.appVersion || body.version || "1.0.0",
+      platform: String(body.platform || existingRow?.platform || "linux").toLowerCase(),
+      hostname: body.hostname || body.deviceLabel || existingRow?.hostname || workerId,
+      arch: body.arch || existingRow?.metadata?.arch || null,
+      appVersion: body.appVersion || body.version || "1.1.0",
       runtime: body.runtime || "ataverse-blood",
       directEndpointUrl,
       directWsUrl,
@@ -1083,38 +1094,58 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
         uiAutomation: true,
         localWorkflowEngine: true,
         localMcpServer: true,
+        powerControl: true,
         karmaLanguages: ["blood", "javascript", "python", "shell"],
       },
       online: true,
       lastHeartbeatAt: nowIso,
     };
     entry.metadata = {
+      ...(existingRow?.metadata && typeof existingRow.metadata === "object" ? existingRow.metadata : {}),
       ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}),
       product: "ataverse",
       runtime: entry.runtime,
+      arch: entry.arch,
+      appVersion: entry.appVersion,
+      directEndpointUrl,
+      directWsUrl,
       protocolVersions: ["ataverse.remote.direct-mcp.v1"],
+      pendingCommands: existingCommands,
     };
     directRemoteRegistry.set(workerId, entry);
-    await sbRestSafe(cfg, sbRest, "atax_local_workers", null, {
-      method: "POST",
-      prefer: "return=representation,resolution=merge-duplicates",
-      body: {
-        worker_id: workerId,
-        status: "online",
-        connection_state: "connected",
-        last_heartbeat_at: nowIso,
-        updated_at: nowIso,
-        platform: entry.platform,
-        hostname: entry.hostname,
-        arch: entry.arch,
-        capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1"],
-        metadata: entry.metadata,
-      },
-    });
+
+    const corePatch = {
+      status: "online",
+      last_heartbeat_at: nowIso,
+      updated_at: nowIso,
+      platform: entry.platform,
+      hostname: entry.hostname,
+      capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1", "power:shutdown"],
+      metadata: entry.metadata,
+    };
+    let persisted = false;
+    if (existingRow) {
+      const patched = await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}`, null, {
+        method: "PATCH",
+        prefer: "return=representation",
+        body: corePatch,
+      });
+      persisted = Array.isArray(patched) && patched.length > 0;
+    } else {
+      const inserted = await sbRestSafe(cfg, sbRest, "atax_local_workers", null, {
+        method: "POST",
+        prefer: "return=representation",
+        body: { worker_id: workerId, ...corePatch },
+      });
+      persisted = Array.isArray(inserted) && inserted.length > 0;
+    }
+    const pendingCommands = existingCommands.filter((c) => c && c.status === "pending");
     return json({
       ok: true,
       protocol: "ataverse.remote.direct-mcp.v1",
+      persisted,
       worker: entry,
+      pendingCommands,
       directConnectAvailable: Boolean(directEndpointUrl || directWsUrl),
     });
   }
