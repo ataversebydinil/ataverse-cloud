@@ -10,3 +10,7 @@ run_worker_first = ["/v1/*", "/api/*", "/auth/*", "/health", "/mcp", "/.well-kno
 
 [vars]
 ATAVERSE_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co"
+ATAVERSE_DOMAIN = "ataverse.todadjp.workers.dev"
+ATAVERSE_MAIN_URL = "https://ataverse.todadjp.workers.dev"
+ATAVERSE_MCP_DOMAIN = "ataverse.todadjp.workers.dev"
+ATAVERSE_MCP_URL = "https://ataverse.todadjp.workers.dev/mcp"
