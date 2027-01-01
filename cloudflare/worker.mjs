@@ -3,6 +3,8 @@
 // alongside pure-Blood backend contracts (google_remote_approval.blood,
 // cloudflare_karma_gateway.blood, cloud_router.blood) wired to Supabase Auth + PostgREST.
 
+import { handleSpaApiRequest } from "./api-routes.mjs";
+
 const DEFAULT_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co";
 const APPROVALS_TABLE = "ataverse_remote_approvals";
 
@@ -349,6 +351,7 @@ export default {
           service: "ataverse-cloud",
           ui: "ataverse-ui-react",
           backend: "blood-contracts",
+          databaseTransport: cfg.supabaseConfigured ? "supabase-data-api" : "unconfigured",
           site_id: cfg.siteId,
           contracts: {
             auth: cfg.authContract,
@@ -523,6 +526,26 @@ export default {
         return json(receipt, 202);
       }
 
+      // Delegate SPA API routes to modular handler (always returns JSON/SSE, never SPA HTML)
+      if (path.startsWith("/api/")) {
+        const apiRes = await handleSpaApiRequest({
+          request,
+          cfg,
+          url,
+          path,
+          method: request.method,
+          json,
+          corsHeaders,
+          sbRest,
+        });
+        if (apiRes) return apiRes;
+      }
+
+      // CRITICAL: Never allow /api/* or /v1/* to fall through to SPA fallback HTML.
+      if (path.startsWith("/api/") || path.startsWith("/v1/")) {
+        return json({ error: "Not found", path }, 404);
+      }
+
       // Serve the exact TypeScript + React ATAX UI from Cloudflare Workers ASSETS
       if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
         const assetRes = await env.ASSETS.fetch(request);
@@ -530,7 +553,7 @@ export default {
           return assetRes;
         }
         // SPA fallback for client-side React routes
-        if (request.method === "GET" && !path.startsWith("/v1/") && !path.startsWith("/api/")) {
+        if (request.method === "GET") {
           const indexUrl = new URL("/index.html", url.origin);
           return env.ASSETS.fetch(new Request(indexUrl, request));
         }
