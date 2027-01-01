@@ -1,5 +1,6 @@
 // ATAVERSE SPA API routes handler for Cloudflare Workers.
 // Every handler returns JSON (or SSE for /api/substrate/events), never SPA HTML.
+// TERRA & NEURA contract shapes mirror @ultrst-armada/kloks 3.0.40 and kloks_blood 0.3.1.
 
 function asArray(val) {
   return Array.isArray(val) ? val : [];
@@ -11,6 +12,65 @@ function decodeSeg(s) {
   } catch {
     return s;
   }
+}
+
+function isHealthyShard(s) {
+  return Boolean(s && (s.status === "active" || s.status === "healthy" || s.status === "ready"));
+}
+
+// Mirrors @ultrst-armada/kloks 3.0.40 calculateBurrowUsage().
+function calculateBurrowUsage(shardsInput) {
+  const shards = asArray(shardsInput);
+  const activeShards = shards.filter(isHealthyShard).length;
+  const totalShards = shards.length;
+  let requestsLast24h = 0;
+  let memoryMb = 0;
+  let storageMb = 0;
+  let hasMeasured = false;
+
+  for (const s of shards) {
+    if (!s || typeof s !== "object") continue;
+    const req = Number(s.requests_last_24h ?? s.requestsLast24h ?? NaN);
+    const mem = Number(s.memory_mb ?? s.memoryMb ?? NaN);
+    const sto = Number(s.storage_mb ?? s.storageMb ?? NaN);
+    if (Number.isFinite(req) && req >= 0) {
+      requestsLast24h += req;
+      hasMeasured = true;
+    }
+    if (Number.isFinite(mem) && mem >= 0) {
+      memoryMb += mem;
+      hasMeasured = true;
+    }
+    if (Number.isFinite(sto) && sto >= 0) {
+      storageMb += sto;
+      hasMeasured = true;
+    }
+  }
+
+  return {
+    activeShards,
+    totalShards: Math.max(totalShards, activeShards),
+    requestsLast24h,
+    memoryMb,
+    storageMb,
+    usagePercent: 0,
+    usageState: hasMeasured || totalShards > 0 ? "measured" : "unavailable",
+  };
+}
+
+function normalizeBrainRecord(raw, fallbackId = "brain-default") {
+  const b = raw && typeof raw === "object" ? raw : {};
+  const id = String(b.id || fallbackId);
+  return {
+    ...b,
+    id,
+    name: String(b.name || id),
+    kind: String(b.kind || "long_term"),
+    scopeKey: String(b.scopeKey || b.scope_key || `visions:brain:${id}`),
+    description: String(b.description || ""),
+    nodeCount: Math.max(0, Number(b.nodeCount ?? b.node_count ?? 0) || 0),
+    edgeCount: Math.max(0, Number(b.edgeCount ?? b.edge_count ?? 0) || 0),
+  };
 }
 
 async function sbRestSafe(cfg, sbRest, path, fallback = [], options = {}) {
@@ -191,6 +251,59 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     return json({ messages: asArray(messages) });
   }
 
+  // --- Substrate: NEURA Brains, Visions/Goals & Systems ---
+  if ((path === "/api/substrate/brains" || path === "/api/brains") && method === "GET") {
+    const rows = asArray(await sbRestSafe(cfg, sbRest, "atax_brains?limit=100", []));
+    const brains = rows.map((r, i) => normalizeBrainRecord(r, `brain-${i}`));
+    return json({ ok: true, brains, items: brains });
+  }
+
+  if ((path === "/api/substrate/brains" || path === "/api/brains") && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const id = body.id || `brain_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const record = normalizeBrainRecord({ ...body, id, created_at: nowIso, updated_at: nowIso }, id);
+    const inserted = await sbRestSafe(cfg, sbRest, "atax_brains", null, {
+      method: "POST",
+      body: { id: record.id, name: record.name, kind: record.kind, description: record.description, created_at: nowIso, updated_at: nowIso },
+      prefer: "return=representation",
+    });
+    const brain = Array.isArray(inserted) && inserted[0] ? normalizeBrainRecord(inserted[0], id) : record;
+    return json({ ok: true, brain }, 201);
+  }
+
+  const brainMatch = path.match(/^\/api\/(?:substrate\/)?brains\/([^/]+)$/);
+  if (brainMatch) {
+    const brainId = decodeSeg(brainMatch[1]);
+    if (method === "GET") {
+      const rows = asArray(await sbRestSafe(cfg, sbRest, `atax_brains?id=eq.${encodeURIComponent(brainId)}&limit=1`, []));
+      const brain = normalizeBrainRecord(rows[0] || { id: brainId }, brainId);
+      return json({ ok: true, brain });
+    }
+    if (method === "PUT" || method === "PATCH") {
+      const body = await request.json().catch(() => ({}));
+      const brain = normalizeBrainRecord({ ...body, id: brainId, updated_at: nowIso }, brainId);
+      return json({ ok: true, brain });
+    }
+    if (method === "DELETE") {
+      await sbRestSafe(cfg, sbRest, `atax_brains?id=eq.${encodeURIComponent(brainId)}`, null, { method: "DELETE" });
+      return json({ ok: true, id: brainId });
+    }
+  }
+
+  if (method === "GET" && (path === "/api/substrate/visions-goals" || path === "/api/substrate/visions" || path === "/api/substrate/goals")) {
+    const [visions, goals, edges] = await Promise.all([
+      sbRestSafe(cfg, sbRest, "atax_visions?limit=200", []),
+      sbRestSafe(cfg, sbRest, "atax_goals?limit=200", []),
+      sbRestSafe(cfg, sbRest, "atax_vision_edges?limit=500", []),
+    ]);
+    return json({ ok: true, visions: asArray(visions), goals: asArray(goals), edges: asArray(edges), items: [] });
+  }
+
+  if (method === "GET" && path === "/api/substrate/systems") {
+    const systems = asArray(await sbRestSafe(cfg, sbRest, "atax_systems?limit=100", []));
+    return json({ ok: true, systems, items: systems });
+  }
+
   // --- Substrate: Neura / Intelligence Router ---
   if (method === "GET" && path === "/api/substrate/intelligence-models") {
     const models = asArray(await sbRestSafe(cfg, sbRest, "atax_intelligence_models?limit=200", []));
@@ -204,7 +317,14 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
 
   if (method === "POST" && path === "/api/substrate/intelligence-models/refresh") {
     const models = asArray(await sbRestSafe(cfg, sbRest, "atax_intelligence_models?limit=200", []));
-    return json({ ok: true, models, notWorkingAccounts: [] });
+    const providers = new Set(models.map((m) => m && (m.provider || m.provider_id || m.providerId)).filter(Boolean));
+    return json({
+      ok: true,
+      models,
+      modelsSeen: models.length,
+      providersProbed: providers.size,
+      notWorkingAccounts: [],
+    });
   }
 
   if (method === "POST" && path === "/api/substrate/intelligence-models/readiness-test") {
@@ -297,7 +417,7 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       ...f,
       shards: Array.isArray(f.shards) ? f.shards : (shardsByFurnace.get(f.id) || []),
     }));
-    const activeShards = shards.filter((s) => s && (s.status === "active" || s.status === "healthy" || s.status === "ready")).length;
+    const activeShards = shards.filter(isHealthyShard).length;
     return json({
       element: "ferna",
       unitName: "Furnace",
@@ -312,7 +432,7 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
         healthyShards: activeShards,
         byCategory: { ci: 0, container: 0, worker: 0 },
         usagePercent: 0,
-        usageState: "ok",
+        usageState: shards.length > 0 ? "measured" : "unavailable",
         availableAccountCount: 0,
       },
       fetchedAt: nowIso,
@@ -365,12 +485,29 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       if (!capsByBurrow.has(bid)) capsByBurrow.set(bid, []);
       capsByBurrow.get(bid).push(l);
     }
-    const burrows = asArray(burrowsRaw).map((b) => ({
-      ...b,
-      shards: Array.isArray(b.shards) ? b.shards : (shardsByBurrow.get(b.id) || []),
-      capabilities: Array.isArray(b.capabilities) ? b.capabilities : (capsByBurrow.get(b.id) || []),
-    }));
-    const activeShards = shards.filter((s) => s && (s.status === "active" || s.status === "healthy" || s.status === "ready")).length;
+    const burrows = asArray(burrowsRaw).map((b) => {
+      const burrowShards = Array.isArray(b.shards) ? b.shards : (shardsByBurrow.get(b.id) || []);
+      const linkedCapabilities = Array.isArray(b.linkedCapabilities)
+        ? b.linkedCapabilities
+        : (Array.isArray(b.capabilities) ? b.capabilities : (capsByBurrow.get(b.id) || []));
+      const baseUsage = calculateBurrowUsage(burrowShards);
+      const usage = b.usage && typeof b.usage === "object"
+        ? {
+            ...baseUsage,
+            ...b.usage,
+            activeShards: Math.max(0, Number(b.usage.activeShards ?? baseUsage.activeShards) || 0),
+          }
+        : baseUsage;
+      return {
+        ...b,
+        shards: burrowShards,
+        linkedCapabilities,
+        capabilities: linkedCapabilities,
+        usage,
+      };
+    });
+    const activeShards = shards.filter(isHealthyShard).length;
+    const anyMeasured = burrows.some((b) => b.usage && b.usage.usageState === "measured");
     return json({
       element: "terra",
       unitName: "Burrow",
@@ -385,7 +522,7 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
         healthyShards: activeShards,
         byCategory: { edge: 0, hosting: 0, container: 0, worker: 0 },
         usagePercent: 0,
-        usageState: "ok",
+        usageState: anyMeasured ? "measured" : "unavailable",
         availableAccountCount: 0,
       },
       fetchedAt: nowIso,
@@ -494,6 +631,11 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
         updatedAt: null,
       },
     });
+  }
+
+  // --- Domain-space fallback (prevents NEURA HTTP 404 banners) ---
+  if (path.startsWith("/api/domain-space/")) {
+    return json({ ok: true, path, items: [], data: {} });
   }
 
   return null;

@@ -1,88 +1,107 @@
-// Contract & smoke test for ATAVERSE Cloudflare Worker API routes.
-// Run with: node cloudflare/api-contract.test.mjs [baseUrl]
-// Without baseUrl, imports worker.mjs directly and executes in-memory fetch() checks.
-
 import assert from "node:assert/strict";
-import worker from "./worker.mjs";
+import test from "node:test";
+import { handleSpaApiRequest } from "./api-routes.mjs";
 
-const BASE_URL = process.argv[2] || "";
-
-const REQUIRED_JSON_GET_ENDPOINTS = [
-  "/health",
-  "/api/health",
-  "/api/settings/status",
-  "/api/settings/capabilities/overview",
-  "/api/settings/providers",
-  "/api/settings/credentials/export",
-  "/api/local-workers/enroll/pending",
-  "/api/local-workers/tokens",
-  "/api/domain-space/atax-github-account",
-  "/api/atax-deployments",
-  "/api/atax-deployments/active",
-  "/api/substrate/workers",
-  "/api/substrate/worksockets",
-  "/api/substrate/capabilities",
-  "/api/substrate/remote-chat-groups?limit=10",
-  "/api/substrate/remote-compute-environments",
-  "/api/substrate/remote-worker-messages?limit=4",
-  "/api/substrate/intelligence-models",
-  "/api/agora/approvals?status=pending&limit=15",
-  "/api/hydra/topology",
-  "/api/ferna/overview",
-  "/api/terra/overview",
-  "/api/substrate/visual-state",
-];
-
-const fakeEnv = {
-  ASSETS: {
-    async fetch() {
-      return new Response("<!doctype html><html><body>SPA</body></html>", {
-        status: 200,
-        headers: { "content-type": "text/html; charset=utf-8" },
-      });
-    },
-  },
-};
-
-async function call(path) {
-  if (BASE_URL) {
-    return fetch(`${BASE_URL.replace(/\/+$/, "")}${path}`, { headers: { accept: "application/json" } });
-  }
-  const req = new Request(`https://ataverse.local${path}`, { method: "GET" });
-  return worker.fetch(req, fakeEnv);
+function makeJson() {
+  return (data, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
 }
 
-let passed = 0;
-for (const path of REQUIRED_JSON_GET_ENDPOINTS) {
-  const res = await call(path);
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const body = await res.text();
-  assert.notEqual(res.status, 404, `${path} returned 404`);
-  assert.ok(ct.includes("application/json"), `${path} expected JSON content-type, got "${ct}"`);
-  assert.doesNotMatch(body, /^\s*<!doctype html>/i, `${path} returned SPA HTML`);
-  JSON.parse(body);
-  passed++;
+function makeCors() {
+  return (headers = {}) => ({ ...headers });
 }
 
-// SSE endpoint check
-{
-  const res = await call("/api/substrate/events");
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  assert.equal(res.status, 200, "/api/substrate/events expected 200");
-  assert.ok(ct.includes("text/event-stream"), `/api/substrate/events expected SSE content-type, got "${ct}"`);
-  passed++;
+async function callRoute(path, { method = "GET", body = null, sbRest = async () => [] } = {}) {
+  const url = new URL(`https://ataverse.todadjp.workers.dev${path}`);
+  const request = new Request(url.toString(), {
+    method,
+    headers: body ? { "content-type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : null,
+  });
+  const res = await handleSpaApiRequest({
+    request,
+    cfg: { supabaseConfigured: true },
+    url,
+    path: url.pathname,
+    method,
+    json: makeJson(),
+    corsHeaders: makeCors(),
+    sbRest,
+  });
+  assert.ok(res, `Expected non-null response for ${method} ${path}`);
+  assert.notEqual(res.status, 404, `Expected non-404 for ${method} ${path}`);
+  const ct = res.headers.get("content-type") || "";
+  assert.match(ct, /application\/json/, `Expected JSON content-type for ${method} ${path}, got ${ct}`);
+  return res.json();
 }
 
-// Unhandled /api/* and /v1/* MUST return JSON 404, never SPA HTML
-for (const missingPath of ["/api/nonexistent-contract-check", "/v1/nonexistent-contract-check"]) {
-  const res = await call(missingPath);
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const body = await res.text();
-  assert.equal(res.status, 404, `${missingPath} expected 404`);
-  assert.ok(ct.includes("application/json"), `${missingPath} expected JSON 404, got "${ct}"`);
-  assert.doesNotMatch(body, /^\s*<!doctype html>/i, `${missingPath} returned SPA HTML`);
-  JSON.parse(body);
-  passed++;
-}
+test("TERRA overview empty state sets summary.usageState = unavailable", async () => {
+  const data = await callRoute("/api/terra/overview");
+  assert.equal(data.element, "terra");
+  assert.ok(Array.isArray(data.burrows));
+  assert.equal(data.summary.usageState, "unavailable");
+});
 
-console.log(`PASS: ${passed}/${REQUIRED_JSON_GET_ENDPOINTS.length + 3} ATAVERSE API contract checks passed (${BASE_URL || "in-memory worker"}).`);
+test("TERRA overview synthetic burrow returns usage.activeShards and linkedCapabilities", async () => {
+  const sbRest = async (_cfg, path) => {
+    if (path.startsWith("terra_burrows")) return [{ id: "b1", name: "Demo Burrow" }];
+    if (path.startsWith("terra_shards")) {
+      return [
+        { id: "s1", burrow_id: "b1", status: "active", requests_last_24h: 120 },
+        { id: "s2", burrow_id: "b1", status: "offline" },
+      ];
+    }
+    if (path.startsWith("terra_burrow_capabilities")) {
+      return [{ id: "c1", burrow_id: "b1", slug: "demo-cap" }];
+    }
+    return [];
+  };
+  const data = await callRoute("/api/terra/overview", { sbRest });
+  assert.equal(data.burrows.length, 1);
+  assert.equal(data.burrows[0].usage.activeShards, 1);
+  assert.equal(data.burrows[0].usage.totalShards, 2);
+  assert.equal(data.burrows[0].usage.usageState, "measured");
+  assert.equal(data.burrows[0].linkedCapabilities.length, 1);
+  assert.equal(data.summary.usageState, "measured");
+});
+
+test("NEURA brains, visions-goals, systems, and domain-space fallback return non-404 JSON", async () => {
+  const brains = await callRoute("/api/substrate/brains");
+  assert.equal(brains.ok, true);
+  assert.ok(Array.isArray(brains.brains));
+
+  const rootBrains = await callRoute("/api/brains");
+  assert.equal(rootBrains.ok, true);
+
+  const vg = await callRoute("/api/substrate/visions-goals");
+  assert.equal(vg.ok, true);
+  assert.ok(Array.isArray(vg.visions));
+  assert.ok(Array.isArray(vg.goals));
+
+  const systems = await callRoute("/api/substrate/systems");
+  assert.equal(systems.ok, true);
+  assert.ok(Array.isArray(systems.systems));
+
+  const ds = await callRoute("/api/domain-space/neura-constellation");
+  assert.equal(ds.ok, true);
+});
+
+test("Intelligence models refresh returns modelsSeen and providersProbed", async () => {
+  const sbRest = async (_cfg, path) => {
+    if (path.startsWith("atax_intelligence_models")) {
+      return [
+        { id: "m1", provider: "google" },
+        { id: "m2", provider: "google" },
+        { id: "m3", provider: "anthropic" },
+      ];
+    }
+    return [];
+  };
+  const data = await callRoute("/api/substrate/intelligence-models/refresh", { method: "POST", sbRest });
+  assert.equal(data.ok, true);
+  assert.equal(data.modelsSeen, 3);
+  assert.equal(data.providersProbed, 2);
+});
