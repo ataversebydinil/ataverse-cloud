@@ -381,23 +381,17 @@ async function composeFromIntent(intent, env) {
         body: JSON.stringify({
           model: 'gemini-decision-2',
           context: `Compose an acyclic Ataverse Techne workflow for intent: ${intent}`,
-          questions: [{ id: 'pattern', choice: { options: ['search_analyse_summarise', 'remote_execute', 'deploy_and_verify'] } }],
+          questions: [{ id: 'pattern', choice: { options: ['search_analyse_summarise', 'storage_compute_summarise', 'remote_execute', 'deploy_and_verify'] } }],
         }),
       });
       if (resp.ok) decisionMeta = { ...decisionMeta, mode: 'google_decisions_live', response: await resp.json() };
     } catch { /* fallback to deterministic composition */ }
   }
+  const { nodes, edges } = buildIntentNodes(intent);
   const definition = {
     name: `Workflow: ${String(intent || 'Untitled').slice(0, 64)}`,
-    nodes: [
-      { id: 'n1', category: 'neura', kind: 'module_adapter', operation: 'search', config: { mode: 'semantic' } },
-      { id: 'n2', category: 'neura', kind: 'module_adapter', operation: 'analyse', config: {} },
-      { id: 'n3', category: 'neura', kind: 'module_adapter', operation: 'summarise', config: {} },
-    ],
-    edges: [
-      { from: 'n1', to: 'n2', fromPort: 'out', toPort: 'in' },
-      { from: 'n2', to: 'n3', fromPort: 'out', toPort: 'in' },
-    ],
+    nodes,
+    edges,
   };
   return { ok: true, status: 'draft', orchestrator: 'techne', decisionRouter: 'indra', decisionMeta, definition, validation: validateWorkflowDag(definition) };
 }
@@ -406,23 +400,136 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
   const op = String(operation || '').trim().toLowerCase();
   const ownerId = ctx.ownerId || 'owner_default';
   const nowMs = Date.now();
-  if (op === 'operations.list') return { ok: true, operations: WORKFLOW_OPERATIONS, architecture: 'atax-workflow-first-v1' };
-  if (op === 'discover' || op === 'nodes') {
-    const q = String(input.query || '').toLowerCase();
-    const nodes = q ? CAPABILITY_NODES.filter((n) => JSON.stringify(n).toLowerCase().includes(q)) : CAPABILITY_NODES;
-    return { ok: true, nodes, executionBackplane: ['klev', 'mycelium', 'karma', 'gravity'], directRemoteProtocol: 'ataverse.remote.direct-mcp.v1' };
+  await hydrateOwnerState(ownerId);
+
+  if (op === 'operations.list') {
+    return { ok: true, operations: WORKFLOW_OPERATIONS, architecture: 'atax-workflow-first-v1' };
   }
-  if (op === 'compose' || op === 'compose_from_intent') return composeFromIntent(input.intent || input.goal || '', env);
-  if (op === 'validate') return { ok: true, ...validateWorkflowDag(input.definition || input) };
-  if (op === 'save' || op === 'edit') {
+
+  if (op === 'discover' || op === 'nodes') {
+    const cat = String(input.category || '').trim().toLowerCase();
+    const q = String(input.query || '').trim().toLowerCase();
+    let nodes = CAPABILITY_NODES;
+    if (cat && cat !== 'all') {
+      nodes = nodes.filter((n) => n.category.toLowerCase() === cat);
+    }
+    if (q) {
+      nodes = nodes.filter((n) => JSON.stringify(n).toLowerCase().includes(q));
+    }
+    return {
+      ok: true,
+      count: nodes.length,
+      nodes,
+      executionBackplane: ['klev', 'mycelium', 'karma', 'gravity'],
+      directRemoteProtocol: 'ataverse.remote.direct-mcp.v1',
+    };
+  }
+
+  if (op === 'compose') {
+    const explicit = input.definition || (Array.isArray(input.nodes) ? input : null);
+    if (explicit && Array.isArray(explicit.nodes) && explicit.nodes.length > 0) {
+      const definition = normalizeDefinition(explicit);
+      const validation = validateWorkflowDag(definition);
+      return {
+        ok: validation.valid,
+        status: 'draft',
+        orchestrator: 'techne',
+        mode: 'explicit_graph',
+        definition,
+        validation,
+      };
+    }
+    return composeFromIntent(input.intent || input.goal || input.name || '', env);
+  }
+
+  if (op === 'compose_from_intent') {
+    return composeFromIntent(input.intent || input.goal || '', env);
+  }
+
+  if (op === 'validate') {
     const def = input.definition || input;
+    return { ok: true, ...validateWorkflowDag(def) };
+  }
+
+  if (op === 'save' || op === 'edit') {
+    const rawDef = input.definition || input;
+    const def = normalizeDefinition({
+      ...rawDef,
+      name: input.name || rawDef?.name || 'Untitled Workflow',
+    });
     const val = validateWorkflowDag(def);
     if (!val.valid) return { ok: false, error: 'WORKFLOW_VALIDATION_FAILED', errors: val.errors };
-    const id = input.workflow_id || `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = input.workflow_id || input.workflowId || `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const prev = memWorkflows.get(id);
-    const rec = { workflowId: id, ownerId, revision: prev ? prev.revision + 1 : 1, definition: def, updatedAtMs: nowMs };
+    const rec = {
+      workflowId: id,
+      ownerId,
+      name: def.name,
+      revision: prev ? prev.revision + 1 : 1,
+      definition: def,
+      updatedAtMs: nowMs,
+    };
     memWorkflows.set(id, rec);
+    await persistOwnerState(ownerId);
     return { ok: true, ...rec };
+  }
+
+  if (op === 'search') {
+    const q = String(input.query || '').trim().toLowerCase();
+    const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 200);
+    const workflows = [...memWorkflows.values()]
+      .filter((w) => w.ownerId === ownerId && (!q || JSON.stringify(w).toLowerCase().includes(q)))
+      .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+      .slice(0, limit);
+    return { ok: true, count: workflows.length, workflows };
+  }
+
+  if (op === 'suggest_handle') {
+    const targetNodeId = String(input.node_id || input.nodeId || '').trim();
+    const direction = String(input.handle_direction || input.handleDirection || 'output').toLowerCase();
+    const q = String(input.query || '').trim().toLowerCase();
+    const wfId = input.workflow_id || input.workflowId || '';
+    const wf = wfId ? memWorkflows.get(wfId) : null;
+    const def = input.definition || wf?.definition || null;
+
+    const compatibleExistingNodes = [];
+    if (def && Array.isArray(def.nodes) && targetNodeId) {
+      for (const candidate of def.nodes) {
+        if (!candidate?.id || candidate.id === targetNodeId) continue;
+        const proposedEdge = direction === 'input'
+          ? { from: candidate.id, to: targetNodeId, fromPort: 'out', toPort: 'in' }
+          : { from: targetNodeId, to: candidate.id, fromPort: 'out', toPort: 'in' };
+        const check = validateWorkflowDag({
+          nodes: def.nodes,
+          edges: [...(def.edges || []), proposedEdge],
+        });
+        if (check.acyclic) {
+          compatibleExistingNodes.push({
+            nodeId: candidate.id,
+            category: candidate.category || 'techne',
+            operation: candidate.operation || 'step',
+            port: direction === 'input' ? 'out' : 'in',
+          });
+        }
+      }
+    }
+
+    const catalogSuggestions = CAPABILITY_NODES
+      .filter((n) => !q || JSON.stringify(n).toLowerCase().includes(q))
+      .map((n) => ({
+        nodeKind: n.nodeKind,
+        category: n.category,
+        operations: n.operations,
+        connectPort: direction === 'input' ? (n.outputs[0] || 'out') : (n.inputs[0] || 'in'),
+      }));
+
+    return {
+      ok: true,
+      targetNodeId: targetNodeId || null,
+      handleDirection: direction,
+      compatibleExistingNodes,
+      catalogSuggestions,
+    };
   }
   if (op === 'execute' || op === 'rerun' || op === 'resume') {
     const wf = input.workflow_id ? memWorkflows.get(input.workflow_id) : null;
