@@ -522,3 +522,131 @@ test("MCP workflow covers compose, compose_from_intent, nodes filter, search, su
   assert.equal(fmissing.ok, false);
   assert.equal(fmissing.error, "FRAGMENT_NOT_FOUND");
 });
+
+test("Remote register/heartbeat persists via POST/PATCH and supports remote shutdown queue, delivery, ack, and MCP ataverse_remote_power", async () => {
+  const workersDb = new Map();
+  const sbRest = async (_cfg, path, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    if (path.startsWith("atax_local_workers")) {
+      const m = path.match(/worker_id=eq\.([^&]+)/);
+      const wid = m ? decodeURIComponent(m[1]) : null;
+      if (method === "GET") {
+        if (wid) return workersDb.has(wid) ? [workersDb.get(wid)] : [];
+        return Array.from(workersDb.values());
+      }
+      if (method === "POST") {
+        const body = typeof opts.body === "string" ? JSON.parse(opts.body || "{}") : (opts.body || {});
+        assert.equal("connection_state" in body, false, "must not send nonexistent connection_state column");
+        assert.equal("arch" in body, false, "must not send nonexistent arch column");
+        workersDb.set(body.worker_id, { ...body });
+        return [body];
+      }
+      if (method === "PATCH") {
+        const body = typeof opts.body === "string" ? JSON.parse(opts.body || "{}") : (opts.body || {});
+        const cur = workersDb.get(wid) || { worker_id: wid };
+        const merged = { ...cur, ...body };
+        workersDb.set(wid, merged);
+        return [merged];
+      }
+    }
+    return [];
+  };
+
+  const cfg = { supabaseConfigured: true, supabaseUrl: "https://example.supabase.co", supabaseKey: "test-key" };
+  const callApi = async (method, path, body) => {
+    const req = new Request(`https://ataverse.todadjp.workers.dev${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const res = await handleSpaApiRequest({
+      request: req,
+      cfg,
+      url: new URL(req.url),
+      path: new URL(req.url).pathname,
+      method,
+      json: (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { "content-type": "application/json" } }),
+      corsHeaders: () => ({}),
+      sbRest,
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  const regMac = await callApi("POST", "/api/remote/register", {
+    workerId: "ataverse-macos-mini",
+    platform: "macos",
+    hostname: "Mac-mini.local",
+    capabilities: ["local_execute", "shutdown"],
+  });
+  assert.equal(regMac.status, 200);
+  assert.equal(regMac.data.ok, true);
+  assert.equal(regMac.data.persisted, true);
+  assert.equal(regMac.data.worker.workerId, "ataverse-macos-mini");
+
+  const regLin = await callApi("POST", "/api/remote/register", {
+    workerId: "ataverse-linux-debianhunter",
+    platform: "linux",
+    hostname: "debianhunter",
+    capabilities: ["local_execute", "shutdown"],
+  });
+  assert.equal(regLin.status, 200);
+  assert.equal(regLin.data.persisted, true);
+  assert.equal(regLin.data.worker.workerId, "ataverse-linux-debianhunter");
+
+  const listRes = await callApi("GET", "/api/substrate/workers");
+  assert.equal(listRes.data.onlineCount, 2);
+
+  const sdRes = await callApi("POST", "/api/remote/shutdown", {
+    workerId: "ataverse-macos-mini",
+    reason: "User requested remote shutdown",
+  });
+  assert.equal(sdRes.status, 200);
+  assert.equal(sdRes.data.ok, true);
+  assert.equal(sdRes.data.queued.length, 1);
+  const cmdId = sdRes.data.queued[0].id;
+
+  const hbRes = await callApi("POST", "/api/local-workers/heartbeat", {
+    workerId: "ataverse-macos-mini",
+    platform: "macos",
+    hostname: "Mac-mini.local",
+  });
+  assert.equal(hbRes.status, 200);
+  assert.equal(hbRes.data.pendingCommands.length, 1);
+  assert.equal(hbRes.data.pendingCommands[0].id, cmdId);
+  assert.equal(hbRes.data.pendingCommands[0].action, "shutdown");
+
+  const ackRes = await callApi("POST", "/api/remote/commands/ack", {
+    workerId: "ataverse-macos-mini",
+    commandId: cmdId,
+    status: "executed",
+    output: "shutdown scheduled",
+  });
+  assert.equal(ackRes.status, 200);
+  assert.equal(ackRes.data.ok, true);
+  assert.equal(ackRes.data.command.status, "executed");
+  const remCmds = await callApi("GET", "/api/remote/commands?workerId=ataverse-macos-mini");
+  assert.equal(remCmds.data.commands.filter((c) => c.status === "pending").length, 0);
+
+  const mcpReq = new Request("https://ataverse.todadjp.workers.dev/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: {
+        name: "ataverse_remote_power",
+        arguments: { action: "shutdown", all_online: true, reason: "End of day" },
+      },
+    }),
+  });
+  const { handleMcpJsonRpc } = await import("./mcp-workflow.mjs");
+  const { queueRemotePowerAction, listAtaverseRemotes } = await import("./api-routes.mjs");
+  const mcpRes = await handleMcpJsonRpc(mcpReq, {}, "https://ataverse.todadjp.workers.dev", {
+    listAtaverseRemotes: () => listAtaverseRemotes({ cfg, sbRest }),
+    queueRemotePowerAction: (args) => queueRemotePowerAction({ cfg, sbRest, ...(args || {}) }),
+  });
+  const mcpJson = await mcpRes.json();
+  assert.equal(mcpJson.result.structuredContent.ok, true);
+  assert.equal(mcpJson.result.structuredContent.queued.length, 2);
+});
