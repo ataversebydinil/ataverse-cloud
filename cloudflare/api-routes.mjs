@@ -638,5 +638,90 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     return json({ ok: true, path, items: [], data: {} });
   }
 
+  // --- ATAVERSE Remote Downloads & Release Manifest ---
+  if (method === "GET" && (
+    path === "/api/ataverse-remote/version" ||
+    path === "/api/ataverse-remote/latest" ||
+    path === "/api/ataverse-remote/manifest" ||
+    path.startsWith("/api/ataverse-remote/download/")
+  )) {
+    const supportedPlatforms = ["linux", "macos", "android", "ios"];
+    const rows = asArray(await sbRestSafe(cfg, sbRest, "atax_remote_releases?order=created_at.desc&limit=50", []));
+    const normalizeRelease = (r) => {
+      if (!r || typeof r !== "object") return null;
+      const platform = String(r.platform || r.os || "").toLowerCase();
+      const rawUrl = r.download_url || r.downloadUrl || r.asset_url || r.assetUrl || r.url || "";
+      const downloadUrl = typeof rawUrl === "string" && rawUrl.startsWith("https://") ? rawUrl : null;
+      return {
+        platform,
+        version: r.version || r.tag || null,
+        filename: r.filename || r.asset_name || r.assetName || null,
+        sha256: r.sha256 || r.checksum || null,
+        downloadUrl,
+        publishedAt: r.published_at || r.publishedAt || r.created_at || null,
+      };
+    };
+    const releases = rows.map(normalizeRelease).filter((r) => r && supportedPlatforms.includes(r.platform));
+    const platforms = {};
+    for (const p of supportedPlatforms) {
+      const match = releases.find((r) => r.platform === p && r.downloadUrl);
+      platforms[p] = match
+        ? {
+            available: true,
+            status: "available",
+            version: match.version,
+            filename: match.filename,
+            sha256: match.sha256,
+            downloadUrl: match.downloadUrl,
+            endpoint: `/api/ataverse-remote/download/${p}`,
+            publishedAt: match.publishedAt,
+          }
+        : {
+            available: false,
+            status: "unavailable",
+            reason: "no_release_artifact_published",
+            version: null,
+            downloadUrl: null,
+            endpoint: `/api/ataverse-remote/download/${p}`,
+          };
+    }
+
+    if (path.startsWith("/api/ataverse-remote/download/")) {
+      const plat = decodeSeg(path.slice("/api/ataverse-remote/download/".length)).toLowerCase();
+      if (!supportedPlatforms.includes(plat)) {
+        return json({ ok: false, error: "Unsupported platform", platform: plat, supported: supportedPlatforms }, 400);
+      }
+      const entry = platforms[plat];
+      if (entry.available && entry.downloadUrl) {
+        return Response.redirect(entry.downloadUrl, 302);
+      }
+      return json(
+        {
+          ok: false,
+          available: false,
+          status: "unavailable",
+          reason: "no_release_artifact_published",
+          platform: plat,
+          message: `No published ATAVERSE Remote artifact is available for ${plat} yet.`,
+          fetchedAt: nowIso,
+        },
+        404
+      );
+    }
+
+    const latestAvailable = releases.find((r) => r.downloadUrl) || null;
+    return json({
+      ok: true,
+      available: Boolean(latestAvailable),
+      status: latestAvailable ? "available" : "unavailable",
+      reason: latestAvailable ? null : "no_release_artifact_published",
+      version: latestAvailable ? latestAvailable.version : null,
+      latest: latestAvailable,
+      platforms,
+      releases,
+      fetchedAt: nowIso,
+    });
+  }
+
   return null;
 }
