@@ -1150,6 +1150,88 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     });
   }
 
+  if (
+    method === "POST" &&
+    (path === "/api/remote/power" || path === "/v1/remote/power" || path === "/api/remote/shutdown" || path === "/v1/remote/shutdown")
+  ) {
+    const body = await request.json().catch(() => ({}));
+    const action = String(body.action || (path.endsWith("/shutdown") ? "shutdown" : "shutdown")).trim().toLowerCase();
+    const result = await queueRemotePowerAction({
+      cfg,
+      sbRest,
+      workerId: body.workerId || body.worker_id || "",
+      workerIds: Array.isArray(body.workerIds || body.worker_ids) ? (body.workerIds || body.worker_ids) : [],
+      allOnline: Boolean(body.allOnline || body.all_online),
+      action,
+      delaySeconds: body.delaySeconds ?? body.delay_seconds ?? 0,
+      reason: body.reason || "",
+      requestedBy: body.requestedBy || "ataverse-owner",
+    });
+    return json(result, result.ok ? 200 : 400);
+  }
+
+  if (method === "POST" && (path === "/api/remote/commands/ack" || path === "/v1/remote/commands/ack")) {
+    const body = await request.json().catch(() => ({}));
+    const workerId = String(body.workerId || body.worker_id || "").trim();
+    const commandId = String(body.commandId || body.command_id || "").trim();
+    const status = String(body.status || "completed").trim().toLowerCase();
+    const detail = String(body.detail || "");
+    if (!workerId || !commandId) {
+      return json({ ok: false, error: "workerId and commandId are required" }, 400);
+    }
+    const existingRows = asArray(
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}&limit=1`, [])
+    );
+    const existingRow = existingRows[0] || null;
+    const prevReg = directRemoteRegistry.get(workerId) || null;
+    const cmds = asArray(existingRow?.metadata?.pendingCommands || prevReg?.metadata?.pendingCommands || []);
+    let matched = null;
+    const updatedCmds = cmds.map((c) => {
+      if (c && c.id === commandId) {
+        matched = { ...c, status, detail, ackedAt: nowIso };
+        return matched;
+      }
+      return c;
+    });
+    const nextMeta = {
+      ...(existingRow?.metadata || prevReg?.metadata || { product: "ataverse" }),
+      pendingCommands: updatedCmds.slice(-20),
+    };
+    const isShuttingDown = matched && matched.action === "shutdown" && (status === "executing" || status === "completed");
+    if (prevReg) {
+      prevReg.metadata = nextMeta;
+      if (isShuttingDown) {
+        prevReg.online = false;
+        prevReg.status = "offline";
+      }
+      directRemoteRegistry.set(workerId, prevReg);
+    }
+    if (existingRow) {
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}`, null, {
+        method: "PATCH",
+        body: {
+          ...(isShuttingDown ? { status: "offline" } : {}),
+          updated_at: nowIso,
+          metadata: nextMeta,
+        },
+      });
+    }
+    return json({ ok: true, workerId, commandId, status, command: matched });
+  }
+
+  if (method === "GET" && (path === "/api/remote/commands" || path === "/v1/remote/commands")) {
+    const workerFilter = url.searchParams.get("workerId") || url.searchParams.get("worker_id") || "";
+    const remotes = await listAtaverseRemotes({ cfg, sbRest });
+    const commands = [];
+    for (const r of remotes) {
+      if (workerFilter && r.workerId !== workerFilter) continue;
+      for (const c of asArray(r.metadata?.pendingCommands)) {
+        commands.push({ ...c, workerId: r.workerId, platform: r.platform, workerOnline: r.online });
+      }
+    }
+    return json({ ok: true, count: commands.length, commands });
+  }
+
   if (method === "POST" && (path === "/api/remote/direct-connect/verify" || path === "/v1/remote/direct-connect/verify")) {
     const body = await request.json().catch(() => ({}));
     const token = String(body.sessionToken || body.token || "").trim();
