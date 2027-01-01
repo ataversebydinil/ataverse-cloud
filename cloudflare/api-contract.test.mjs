@@ -419,3 +419,106 @@ test("Pending Mac mini remote approval surfaces in enroll/pending and agora/appr
   assert.equal(approved.status, "approved");
   assert.equal(approvals[0].status, "approved");
 });
+
+test("MCP workflow covers compose, compose_from_intent, nodes filter, search, suggest_handle, inspect, checkpoint, rerun, cancel, and fragments", async () => {
+  const rpc = async (tool, args) => {
+    const res = await worker.fetch(
+      new Request("https://ataverse.todadjp.workers.dev/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ataverse-owner-id": "test-owner-full" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
+      }),
+      {}
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()).result.structuredContent;
+  };
+
+  const ferna = await rpc("ataverse_workflow_nodes", { category: "ferna" });
+  assert.equal(ferna.nodes.length, 1);
+  assert.equal(ferna.nodes[0].category, "ferna");
+
+  const explicit = await rpc("ataverse_workflow", {
+    operation: "compose",
+    input: {
+      name: "explicit-smoke",
+      nodes: [
+        { id: "n1", nodeKind: "hydra.storage", config: { operation: "read" } },
+        { id: "n2", nodeKind: "neura.working_brain", config: { operation: "summarise" } },
+      ],
+      edges: [{ from: "n1", to: "n2" }],
+    },
+  });
+  assert.equal(explicit.ok, true);
+  assert.equal(explicit.mode, "explicit_graph");
+  assert.equal(explicit.definition.name, "explicit-smoke");
+  assert.equal(explicit.definition.nodes[0].category, "hydra");
+
+  const intent = await rpc("ataverse_workflow", {
+    operation: "compose_from_intent",
+    input: { intent: "Read project files from storage, run a remote build job, and summarize results" },
+  });
+  assert.equal(intent.ok, true);
+  assert.equal(intent.definition.nodes.some((n) => n.category === "hydra"), true);
+  assert.equal(intent.definition.nodes.some((n) => n.category === "ferna"), true);
+
+  const saved = await rpc("ataverse_workflow", {
+    operation: "save",
+    input: { name: "explicit-smoke", definition: explicit.definition },
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.revision, 1);
+
+  const edited = await rpc("ataverse_workflow", {
+    operation: "edit",
+    input: { workflow_id: saved.workflowId, name: "explicit-smoke-v2", definition: explicit.definition },
+  });
+  assert.equal(edited.revision, 2);
+
+  const found = await rpc("ataverse_workflow", { operation: "search", input: { query: "explicit-smoke" } });
+  assert.equal(found.ok, true);
+  assert.equal(found.count >= 1, true);
+
+  const suggest = await rpc("ataverse_workflow", {
+    operation: "suggest_handle",
+    input: { workflow_id: saved.workflowId, node_id: "n1" },
+  });
+  assert.equal(suggest.ok, true);
+  assert.ok(suggest.catalogSuggestions.length > 0);
+
+  const wfInspect = await rpc("ataverse_workflow", { operation: "inspect", input: { workflow_id: saved.workflowId } });
+  assert.equal(wfInspect.ok, true);
+  assert.equal(wfInspect.workflow.workflowId, saved.workflowId);
+
+  const run1 = await rpc("ataverse_workflow", { operation: "execute", input: { workflow_id: saved.workflowId } });
+  assert.equal(run1.ok, true);
+
+  const cp = await rpc("ataverse_workflow", { operation: "checkpoint", input: { run_id: run1.runId } });
+  assert.equal(cp.ok, true);
+  assert.equal(cp.checkpointCount, 2);
+
+  const rerun = await rpc("ataverse_workflow", { operation: "rerun", input: { run_id: run1.runId } });
+  assert.equal(rerun.ok, true);
+  assert.equal(rerun.parentRunId, run1.runId);
+
+  const cancelled = await rpc("ataverse_workflow", { operation: "cancel", input: { run_id: rerun.runId } });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.status, "cancelled");
+
+  const run2 = await rpc("ataverse_workflow", { operation: "execute", input: { workflow_id: "wf_other_2", definition: explicit.definition } });
+  assert.equal(run2.ok, true);
+
+  const mined = await rpc("ataverse_workflow", { operation: "fragments.discover", input: { window_days: 30 } });
+  assert.equal(mined.ok, true);
+  assert.equal(mined.count >= 1, true);
+  const fragId = mined.fragments[0].fragmentId;
+  assert.equal(fragId.startsWith("frag_frag_"), false);
+
+  const finspect = await rpc("ataverse_workflow", { operation: "fragments.inspect", input: { fragment_id: fragId } });
+  assert.equal(finspect.ok, true);
+  assert.equal(finspect.fragment.fragmentId, fragId);
+
+  const fmissing = await rpc("ataverse_workflow", { operation: "fragments.inspect", input: { fragment_id: "frag_does_not_exist" } });
+  assert.equal(fmissing.ok, false);
+  assert.equal(fmissing.error, "FRAGMENT_NOT_FOUND");
+});
