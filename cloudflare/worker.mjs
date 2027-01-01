@@ -512,9 +512,9 @@ export default {
           status,
           approved_scopes:
             status === "approved"
-              ? Array.isArray(body.approved_scopes)
+              ? Array.isArray(body.approved_scopes) && body.approved_scopes.length > 0
                 ? body.approved_scopes
-                : ["mcp:read", "mcp:execute"]
+                : ["mcp:read", "mcp:execute", "mcp:direct", "agora:participant", "device:control"]
               : [],
           decided_by: (approver && approver.email) || body.decided_by || "ataverse-owner",
           decision_note: body.decision_note || "",
@@ -522,10 +522,43 @@ export default {
 
         const updated = await updateApprovalStatus(cfg, requestId, patch);
         if (!updated) return json({ error: "Approval request not found" }, 404);
-        return json({ ok: true, request: updated });
+        const cloudMcpUnlocked = status === "approved" && Boolean(updated.email);
+        return json({
+          ok: true,
+          request: updated,
+          allowed_email: cloudMcpUnlocked ? updated.email : null,
+          cloud_mcp_access_enabled: cloudMcpUnlocked,
+          shared_mcp_clients: cloudMcpUnlocked ? ["chatgpt", "gemini", "claude", "mcp"] : [],
+        });
       }
 
-      // Authorize an incoming remote MCP request
+      // List all approved emails authorized to connect ChatGPT/Gemini/MCP clients to main ATAVERSE Cloud
+      if (request.method === "GET" && (path === "/v1/mcp/allowed-emails" || path === "/api/mcp/allowed-emails")) {
+        const approved = await listApprovalRecords(cfg, "approved");
+        const seen = new Set();
+        const emails = [];
+        for (const r of approved) {
+          const e = String((r && r.email) || "").trim().toLowerCase();
+          if (!e || seen.has(e)) continue;
+          seen.add(e);
+          emails.push({
+            email: e,
+            display_name: r.display_name || "",
+            device_label: r.device_label || "",
+            platform: r.platform || "",
+            approved_scopes: r.approved_scopes || [],
+            approved_at: r.updated_at || r.created_at || null,
+          });
+        }
+        return json({
+          ok: true,
+          count: emails.length,
+          emails,
+          shared_mcp_clients: ["chatgpt", "gemini", "claude", "mcp"],
+        });
+      }
+
+      // Authorize an incoming remote or external AI agent (ChatGPT/Gemini) MCP request by email/google_sub
       if (request.method === "GET" && path === "/v1/mcp/authorize") {
         const token = extractBearerToken(request);
         const user = await verifySupabaseUser(token, cfg);
@@ -540,6 +573,8 @@ export default {
         }
         return json({
           authorized: true,
+          cloud_mcp_access_enabled: true,
+          agora_role: "remote_participant",
           google_sub: approved.google_sub,
           email: approved.email,
           scopes: approved.approved_scopes,
