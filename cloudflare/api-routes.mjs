@@ -150,6 +150,89 @@ export async function listAtaverseRemotes({ cfg, sbRest, nowMs = Date.now() }) {
   return Array.from(merged.values());
 }
 
+const ALLOWED_POWER_ACTIONS = new Set(["shutdown", "restart", "sleep", "lock"]);
+
+export async function queueRemotePowerAction({
+  cfg,
+  sbRest,
+  workerId = "",
+  workerIds = [],
+  allOnline = false,
+  action = "shutdown",
+  delaySeconds = 0,
+  reason = "",
+  requestedBy = "ataverse-owner",
+}) {
+  const act = String(action || "shutdown").trim().toLowerCase();
+  if (!ALLOWED_POWER_ACTIONS.has(act)) {
+    return { ok: false, error: `Unsupported power action: ${act}. Allowed: shutdown, restart, sleep, lock` };
+  }
+  const nowIso = new Date().toISOString();
+  const remotes = await listAtaverseRemotes({ cfg, sbRest });
+  let targets = [];
+  if (allOnline) {
+    targets = remotes.filter((r) => r.online);
+  } else {
+    const requestedIds = [
+      ...(workerId ? [String(workerId).trim()] : []),
+      ...asArray(workerIds).map((x) => String(x || "").trim()).filter(Boolean),
+    ];
+    if (requestedIds.length === 0) {
+      return { ok: false, error: "Provide workerId, workerIds, or allOnline=true" };
+    }
+    for (const id of requestedIds) {
+      const found = remotes.find((r) => r.workerId === id) || { workerId: id, online: false, metadata: { product: "ataverse" } };
+      targets.push(found);
+    }
+  }
+  if (targets.length === 0) {
+    return { ok: false, error: "No matching online Ataverse remotes found" };
+  }
+
+  const delay = Math.max(0, Math.min(3600, Number(delaySeconds) || 0));
+  const queued = [];
+  for (const target of targets) {
+    const tid = target.workerId;
+    const cmd = {
+      id: `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      workerId: tid,
+      action: act,
+      delaySeconds: delay,
+      reason: String(reason || ""),
+      requestedBy,
+      requestedAt: nowIso,
+      status: "pending",
+    };
+    const existingRows = asArray(
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(tid)}&limit=1`, [])
+    );
+    const existingRow = existingRows[0] || null;
+    const prevReg = directRemoteRegistry.get(tid) || null;
+    const prevCmds = asArray(existingRow?.metadata?.pendingCommands || prevReg?.metadata?.pendingCommands || []);
+    const nextMeta = {
+      ...(existingRow?.metadata || prevReg?.metadata || { product: "ataverse" }),
+      product: "ataverse",
+      pendingCommands: [...prevCmds, cmd].slice(-20),
+    };
+    if (prevReg) {
+      prevReg.metadata = nextMeta;
+      directRemoteRegistry.set(tid, prevReg);
+    }
+    if (existingRow) {
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(tid)}`, null, {
+        method: "PATCH",
+        body: { updated_at: nowIso, metadata: nextMeta },
+      });
+    }
+    queued.push({
+      ...cmd,
+      platform: target.platform || null,
+      workerOnline: Boolean(target.online),
+    });
+  }
+  return { ok: true, action: act, count: queued.length, queued };
+}
+
 function mapApprovalToEnrollment(r, nowIso) {
   return {
     sessionId: r.request_id,
@@ -861,7 +944,24 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     }
     for (const r of asArray(approvedRows)) {
       const wid = r.device_label || r.request_id;
-      if (!wid || byId.has(wid)) continue;
+      if (!wid) continue;
+      if (byId.has(wid)) {
+        const cur = byId.get(wid);
+        if (!cur.tokenId) cur.tokenId = r.request_id;
+        if (!cur.approvedBy) cur.approvedBy = r.decided_by || "ataverse-owner";
+        continue;
+      }
+      const lowerLabel = String(r.device_label || "").toLowerCase();
+      const matched = Array.from(byId.values()).find((w) => {
+        const wp = String(w.platform || "").toLowerCase();
+        return (lowerLabel.includes("macos") && (wp === "macos" || wp === "darwin")) ||
+               (lowerLabel.includes("linux") && wp === "linux");
+      });
+      if (matched) {
+        if (!matched.tokenId) matched.tokenId = r.request_id;
+        if (!matched.approvedBy) matched.approvedBy = r.decided_by || "ataverse-owner";
+        continue;
+      }
       byId.set(wid, {
         tokenId: r.request_id,
         workerId: wid,
