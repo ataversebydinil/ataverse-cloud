@@ -4,6 +4,7 @@
 // cloudflare_karma_gateway.blood, cloud_router.blood) wired to Supabase Auth + PostgREST.
 
 import { handleSpaApiRequest } from "./api-routes.mjs";
+import { handleMcpJsonRpc, MCP_TOOLS } from "./mcp-workflow.mjs";
 
 const DEFAULT_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co";
 const DEFAULT_DOMAIN = "ataverse.todadjp.workers.dev";
@@ -543,86 +544,19 @@ export default {
           },
         };
         if (request.method === "GET") {
-          return json(mcpDescriptor);
+          return json({
+            ...mcpDescriptor,
+            workflow_first: true,
+            fragments_window_days: 30,
+            direct_remote_protocol: "ataverse.remote.direct-mcp.v1",
+            tools: MCP_TOOLS.map((t) => t.name),
+          });
         }
         if (request.method === "POST") {
-          const rpc = await request.json().catch(() => null);
-          if (!rpc || typeof rpc !== "object" || typeof rpc.method !== "string") {
-            return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }, 400);
-          }
-          const rpcId = rpc.id ?? null;
-          if (rpc.method === "initialize") {
-            return json({
-              jsonrpc: "2.0",
-              id: rpcId,
-              result: {
-                protocolVersion: "2025-03-26",
-                capabilities: { tools: {} },
-                serverInfo: {
-                  name: "ataverse-cloud",
-                  version: "1.0.0",
-                },
-                domain: endpoints.domain,
-                main_url: endpoints.mainUrl,
-                mcp_domain: endpoints.mcpDomain,
-                mcp_url: endpoints.mcpUrl,
-              },
-            });
-          }
-          if (rpc.method === "notifications/initialized") {
-            return new Response(null, { status: 202, headers: corsHeaders() });
-          }
-          if (rpc.method === "ping") {
-            return json({ jsonrpc: "2.0", id: rpcId, result: {} });
-          }
-          if (rpc.method === "tools/list") {
-            return json({
-              jsonrpc: "2.0",
-              id: rpcId,
-              result: {
-                tools: [
-                  {
-                    name: "ataverse_worker_info",
-                    description: "Return the ATAVERSE Cloudflare Worker domain, main URL, MCP domain, MCP URL, and discovery endpoints.",
-                    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-                  },
-                  {
-                    name: "ataverse_health",
-                    description: "Return ATAVERSE Cloud Worker health, contracts, and endpoint URLs.",
-                    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-                  },
-                ],
-              },
-            });
-          }
-          if (rpc.method === "tools/call") {
-            const toolName = rpc.params && typeof rpc.params.name === "string" ? rpc.params.name : "";
-            if (toolName === "ataverse_worker_info" || toolName === "ataverse_health") {
-              const payload = {
-                ...mcpDescriptor,
-                status: "ok",
-                databaseTransport: cfg.supabaseConfigured ? "supabase-data-api" : "unconfigured",
-              };
-              return json({
-                jsonrpc: "2.0",
-                id: rpcId,
-                result: {
-                  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-                  structuredContent: payload,
-                },
-              });
-            }
-            return json({
-              jsonrpc: "2.0",
-              id: rpcId,
-              error: { code: -32602, message: `Unknown tool: ${toolName || "(missing)"}` },
-            }, 400);
-          }
-          return json({
-            jsonrpc: "2.0",
-            id: rpcId,
-            error: { code: -32601, message: `Method not found: ${rpc.method}` },
-          }, 404);
+          const mcpRes = await handleMcpJsonRpc(request, env, endpoints.mainUrl);
+          const headers = new Headers(mcpRes.headers);
+          for (const [k, v] of Object.entries(corsHeaders())) headers.set(k, v);
+          return new Response(mcpRes.body, { status: mcpRes.status, headers });
         }
       }
 
