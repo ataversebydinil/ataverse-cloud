@@ -8,6 +8,29 @@ import { handleSpaApiRequest } from "./api-routes.mjs";
 const DEFAULT_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co";
 const APPROVALS_TABLE = "ataverse_remote_approvals";
 
+const KNOWN_SPA_PATHS = new Set([
+  "/",
+  "/index.html",
+  "/oauth/consent",
+  "/master",
+  "/brains",
+  "/hydra",
+  "/ferna",
+  "/terra",
+  "/deployments",
+  "/intelligence",
+  "/skills",
+  "/workflows",
+  "/messages",
+  "/settings",
+]);
+
+const ROBOTS_TXT = "User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /v1/\n";
+const FAVICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#0B0F14"/><path d="M6 25L12 11L16 17L21 8L26 25H6Z" fill="none" stroke="#DFE4D8" stroke-width="2" stroke-linejoin="miter"/><circle cx="21" cy="8" r="2.4" fill="#38BDF8"/></svg>';
+const INSTALL_SH =
+  '#!/usr/bin/env sh\nset -eu\nexport ATAVERSE_URL="${ATAVERSE_URL:-https://ataverse.todadjp.workers.dev}"\nINSTALL_URL="https://github.com/dinilsdesktopapps/apps/releases/download/linux-v2.0.0/install-atax-remote.sh"\ncurl -fsSL "$INSTALL_URL" | bash -s -- "$@"\n';
+
 const memoryApprovals = new Map();
 const karmaReceipts = new Map();
 
@@ -549,21 +572,59 @@ export default {
         return json({ error: "Not found", path }, 404);
       }
 
+      // Dedicated static responses (never SPA HTML)
+      if (request.method === "GET" || request.method === "HEAD") {
+        if (path === "/robots.txt") {
+          return new Response(request.method === "HEAD" ? null : ROBOTS_TXT, {
+            status: 200,
+            headers: corsHeaders({
+              "content-type": "text/plain; charset=utf-8",
+              "cache-control": "public, max-age=3600",
+            }),
+          });
+        }
+        if (path === "/favicon.ico") {
+          return new Response(request.method === "HEAD" ? null : FAVICON_SVG, {
+            status: 200,
+            headers: corsHeaders({
+              "content-type": "image/svg+xml; charset=utf-8",
+              "cache-control": "public, max-age=86400",
+            }),
+          });
+        }
+        if (path === "/install.sh") {
+          return new Response(request.method === "HEAD" ? null : INSTALL_SH, {
+            status: 200,
+            headers: corsHeaders({
+              "content-type": "text/x-shellscript; charset=utf-8",
+              "cache-control": "public, max-age=300",
+            }),
+          });
+        }
+      }
+
       // Serve the exact TypeScript + React ATAX UI from Cloudflare Workers ASSETS
       if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
         const assetRes = await env.ASSETS.fetch(request);
         if (assetRes.status !== 404) {
           return assetRes;
         }
-        // SPA fallback for client-side React routes
-        if (request.method === "GET") {
+        // SPA fallback ONLY for known client-side React routes (preserves query deep links)
+        if (request.method === "GET" && KNOWN_SPA_PATHS.has(path)) {
           const indexUrl = new URL("/index.html", url.origin);
           return env.ASSETS.fetch(new Request(indexUrl, request));
         }
-        return assetRes;
       }
 
-      return json({ error: "Not found", path }, 404);
+      // Unknown routes return 404 (never SPA HTML)
+      const accept = request.headers.get("accept") || "";
+      if (accept.includes("application/json")) {
+        return json({ error: "Not found", path }, 404);
+      }
+      return new Response(`404 Not Found: ${path}\n`, {
+        status: 404,
+        headers: corsHeaders({ "content-type": "text/plain; charset=utf-8" }),
+      });
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }
