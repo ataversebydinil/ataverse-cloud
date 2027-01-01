@@ -6,6 +6,8 @@
 import { handleSpaApiRequest } from "./api-routes.mjs";
 
 const DEFAULT_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co";
+const DEFAULT_DOMAIN = "ataverse.todadjp.workers.dev";
+const DEFAULT_MAIN_URL = `https://${DEFAULT_DOMAIN}`;
 const APPROVALS_TABLE = "ataverse_remote_approvals";
 
 const KNOWN_SPA_PATHS = new Set([
@@ -49,6 +51,59 @@ function getConfig(env) {
     passkeySecret,
     passkeySource: env.CF_PASSKEY_SECRET ? "CF_PASSKEY_SECRET" : supabaseSecretKey ? "ATAVERSE_SUPABASE_SECRET" : "none",
     supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
+  };
+}
+
+function stripProtocolAndPath(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .replace(/\/+$/, "");
+}
+
+function normalizeOriginUrl(raw, fallback) {
+  const value = String(raw || "").trim();
+  if (!value) return fallback;
+  const withProto = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  return withProto.replace(/\/+$/, "");
+}
+
+function resolveWorkerEndpoints(env, url) {
+  const requestOrigin = url && url.origin && url.origin !== "null" ? url.origin.replace(/\/+$/, "") : "";
+  const envMainUrl = env && env.ATAVERSE_MAIN_URL ? normalizeOriginUrl(env.ATAVERSE_MAIN_URL, "") : "";
+  const envDomain = env && env.ATAVERSE_DOMAIN ? stripProtocolAndPath(env.ATAVERSE_DOMAIN) : "";
+  const mainUrl = envMainUrl || (envDomain ? `https://${envDomain}` : requestOrigin || DEFAULT_MAIN_URL);
+  let domain = envDomain;
+  if (!domain) {
+    try {
+      domain = new URL(mainUrl).host;
+    } catch {
+      domain = (url && url.host) || DEFAULT_DOMAIN;
+    }
+  }
+
+  const envMcpUrl = env && env.ATAVERSE_MCP_URL ? normalizeOriginUrl(env.ATAVERSE_MCP_URL, "") : "";
+  const envMcpDomain = env && env.ATAVERSE_MCP_DOMAIN ? stripProtocolAndPath(env.ATAVERSE_MCP_DOMAIN) : "";
+  const mcpUrl = envMcpUrl || (envMcpDomain ? `https://${envMcpDomain}/mcp` : `${mainUrl}/mcp`);
+  let mcpDomain = envMcpDomain;
+  if (!mcpDomain) {
+    try {
+      mcpDomain = new URL(mcpUrl).host;
+    } catch {
+      mcpDomain = domain;
+    }
+  }
+
+  return {
+    domain,
+    mainUrl,
+    mcpDomain,
+    mcpUrl,
+    healthUrl: `${mainUrl}/health`,
+    googleOauthEntrypoint: `${mainUrl}/auth/google`,
+    oauthProtectedResourceUrl: `${mainUrl}/.well-known/oauth-protected-resource`,
+    oauthAuthorizationServerUrl: `${mainUrl}/.well-known/oauth-authorization-server`,
   };
 }
 
@@ -292,6 +347,7 @@ export default {
     const cfg = getConfig(env);
     const url = new URL(request.url);
     const path = url.pathname;
+    const endpoints = resolveWorkerEndpoints(env, url);
 
     try {
       // Direct Supabase Google OAuth redirect entrypoint
@@ -305,10 +361,18 @@ export default {
       if (request.method === "GET" && path === "/api/settings/status") {
         const session = await resolveAppSession(request, cfg);
         return json({
+          domain: endpoints.domain,
+          mainUrl: endpoints.mainUrl,
+          mcpDomain: endpoints.mcpDomain,
+          mcpUrl: endpoints.mcpUrl,
           backend: {
             reachable: true,
             service: "ataverse-cloud",
             persistence: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
+            domain: endpoints.domain,
+            mainUrl: endpoints.mainUrl,
+            mcpDomain: endpoints.mcpDomain,
+            mcpUrl: endpoints.mcpUrl,
           },
           authentication: {
             authenticated: session.authenticated,
@@ -379,6 +443,18 @@ export default {
           backend: "blood-contracts",
           databaseTransport: cfg.supabaseConfigured ? "supabase-data-api" : "unconfigured",
           site_id: cfg.siteId,
+          domain: endpoints.domain,
+          main_url: endpoints.mainUrl,
+          mcp_domain: endpoints.mcpDomain,
+          mcp_url: endpoints.mcpUrl,
+          urls: {
+            main: endpoints.mainUrl,
+            mcp: endpoints.mcpUrl,
+            health: endpoints.healthUrl,
+            google_oauth: endpoints.googleOauthEntrypoint,
+            oauth_protected_resource: endpoints.oauthProtectedResourceUrl,
+            oauth_authorization_server: endpoints.oauthAuthorizationServerUrl,
+          },
           contracts: {
             auth: cfg.authContract,
             karma: cfg.karmaContract,
@@ -386,7 +462,7 @@ export default {
           },
           supabase: {
             url: cfg.supabaseUrl,
-            google_oauth_entrypoint: `${url.origin}/auth/google`,
+            google_oauth_entrypoint: endpoints.googleOauthEntrypoint,
             persistence: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
             table: APPROVALS_TABLE,
           },
@@ -396,6 +472,158 @@ export default {
             engines: ["acorn"],
           },
         });
+      }
+
+      // OAuth 2.0 Protected Resource Metadata (RFC 9728) for MCP clients
+      if (
+        request.method === "GET" &&
+        (path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp")
+      ) {
+        return json({
+          resource: endpoints.mcpUrl,
+          domain: endpoints.domain,
+          main_url: endpoints.mainUrl,
+          mcp_domain: endpoints.mcpDomain,
+          mcp_url: endpoints.mcpUrl,
+          authorization_servers: [`${cfg.supabaseUrl}/auth/v1`],
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["openid", "profile", "email", "offline_access"],
+          resource_documentation: endpoints.healthUrl,
+          registration_endpoint: `${cfg.supabaseUrl}/auth/v1/oauth/clients/register`,
+        });
+      }
+
+      // OAuth 2.0 Authorization Server Metadata (RFC 8414)
+      if (request.method === "GET" && path === "/.well-known/oauth-authorization-server") {
+        const issuer = `${cfg.supabaseUrl}/auth/v1`;
+        return json({
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          jwks_uri: `${issuer}/.well-known/jwks.json`,
+          userinfo_endpoint: `${issuer}/oauth/userinfo`,
+          registration_endpoint: `${issuer}/oauth/clients/register`,
+          scopes_supported: ["openid", "profile", "email", "phone", "offline_access"],
+          response_types_supported: ["code"],
+          response_modes_supported: ["query"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          subject_types_supported: ["public"],
+          id_token_signing_alg_values_supported: ["RS256", "HS256", "ES256", "ES384", "ES512"],
+          token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
+          claims_supported: ["sub", "aud", "iss", "exp", "iat", "auth_time", "nonce", "email", "email_verified", "phone_number", "phone_number_verified", "name", "picture", "preferred_username", "updated_at"],
+          code_challenge_methods_supported: ["S256", "plain"],
+        });
+      }
+
+      // ATAVERSE Cloud MCP endpoint discovery (GET) & JSON-RPC 2.0 handler (POST)
+      if (path === "/mcp" || path === "/api/mcp") {
+        const mcpDescriptor = {
+          ok: true,
+          service: "ataverse-cloud",
+          site_id: cfg.siteId,
+          protocol: "mcp-streamable-http",
+          domain: endpoints.domain,
+          main_url: endpoints.mainUrl,
+          mcp_domain: endpoints.mcpDomain,
+          mcp_url: endpoints.mcpUrl,
+          endpoints: {
+            main: endpoints.mainUrl,
+            mcp: endpoints.mcpUrl,
+            health: endpoints.healthUrl,
+            google_oauth: endpoints.googleOauthEntrypoint,
+            oauth_protected_resource: endpoints.oauthProtectedResourceUrl,
+            oauth_authorization_server: endpoints.oauthAuthorizationServerUrl,
+            allowed_emails: `${endpoints.mainUrl}/v1/mcp/allowed-emails`,
+            authorize: `${endpoints.mainUrl}/v1/mcp/authorize`,
+          },
+          contracts: {
+            auth: cfg.authContract,
+            karma: cfg.karmaContract,
+            orchestration: cfg.orchestrationContract,
+          },
+        };
+        if (request.method === "GET") {
+          return json(mcpDescriptor);
+        }
+        if (request.method === "POST") {
+          const rpc = await request.json().catch(() => null);
+          if (!rpc || typeof rpc !== "object" || typeof rpc.method !== "string") {
+            return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }, 400);
+          }
+          const rpcId = rpc.id ?? null;
+          if (rpc.method === "initialize") {
+            return json({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                serverInfo: {
+                  name: "ataverse-cloud",
+                  version: "1.0.0",
+                },
+                domain: endpoints.domain,
+                main_url: endpoints.mainUrl,
+                mcp_domain: endpoints.mcpDomain,
+                mcp_url: endpoints.mcpUrl,
+              },
+            });
+          }
+          if (rpc.method === "notifications/initialized") {
+            return new Response(null, { status: 202, headers: corsHeaders() });
+          }
+          if (rpc.method === "ping") {
+            return json({ jsonrpc: "2.0", id: rpcId, result: {} });
+          }
+          if (rpc.method === "tools/list") {
+            return json({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: {
+                tools: [
+                  {
+                    name: "ataverse_worker_info",
+                    description: "Return the ATAVERSE Cloudflare Worker domain, main URL, MCP domain, MCP URL, and discovery endpoints.",
+                    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+                  },
+                  {
+                    name: "ataverse_health",
+                    description: "Return ATAVERSE Cloud Worker health, contracts, and endpoint URLs.",
+                    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+                  },
+                ],
+              },
+            });
+          }
+          if (rpc.method === "tools/call") {
+            const toolName = rpc.params && typeof rpc.params.name === "string" ? rpc.params.name : "";
+            if (toolName === "ataverse_worker_info" || toolName === "ataverse_health") {
+              const payload = {
+                ...mcpDescriptor,
+                status: "ok",
+                databaseTransport: cfg.supabaseConfigured ? "supabase-data-api" : "unconfigured",
+              };
+              return json({
+                jsonrpc: "2.0",
+                id: rpcId,
+                result: {
+                  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+                  structuredContent: payload,
+                },
+              });
+            }
+            return json({
+              jsonrpc: "2.0",
+              id: rpcId,
+              error: { code: -32602, message: `Unknown tool: ${toolName || "(missing)"}` },
+            }, 400);
+          }
+          return json({
+            jsonrpc: "2.0",
+            id: rpcId,
+            error: { code: -32601, message: `Method not found: ${rpc.method}` },
+          }, 404);
+        }
       }
 
       // Verified Google user identity + MCP approval status
@@ -552,6 +780,10 @@ export default {
         }
         return json({
           ok: true,
+          domain: endpoints.domain,
+          main_url: endpoints.mainUrl,
+          mcp_domain: endpoints.mcpDomain,
+          mcp_url: endpoints.mcpUrl,
           count: emails.length,
           emails,
           shared_mcp_clients: ["chatgpt", "gemini", "claude", "mcp"],
@@ -574,6 +806,10 @@ export default {
         return json({
           authorized: true,
           cloud_mcp_access_enabled: true,
+          domain: endpoints.domain,
+          main_url: endpoints.mainUrl,
+          mcp_domain: endpoints.mcpDomain,
+          mcp_url: endpoints.mcpUrl,
           agora_role: "remote_participant",
           google_sub: approved.google_sub,
           email: approved.email,
