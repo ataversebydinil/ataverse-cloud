@@ -14,3 +14,10 @@ ATAVERSE_DOMAIN = "ataverse.todadjp.workers.dev"
 ATAVERSE_MAIN_URL = "https://ataverse.todadjp.workers.dev"
 ATAVERSE_MCP_DOMAIN = "ataverse.todadjp.workers.dev"
 ATAVERSE_MCP_URL = "https://ataverse.todadjp.workers.dev/mcp"
+ATAVERSE_HOT_STATE_TRANSPORT = "cloudflare-d1"
+ATAX_HOT_STATE_TRANSPORT = "cloudflare-d1"
+
+[[d1_databases]]
+binding = "ATAVERSE_DB"
+database_name = "atax-state"
+database_id = "6c2e7da4-196b-4167-acac-1c260bd11a7f"
