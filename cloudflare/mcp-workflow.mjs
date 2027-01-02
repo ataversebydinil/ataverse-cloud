@@ -1,3 +1,5 @@
+import { loadHotOwnerState, saveHotOwnerState } from "./d1-hot-state.mjs";
+
 // Ataverse Cloud Workflow-First MCP Boundary (ATAX-Standard)
 // Consumes the canonical Ataverse Core / KloksBLOOD Techne contract:
 //   - Minimal public MCP tools (workflow-first orchestration, never raw module sprawl)
@@ -36,13 +38,16 @@ function ownerCacheKey(ownerId) {
   return new Request(`https://ataverse-internal.local/mcp-state/v1/${encodeURIComponent(ownerId || 'owner_default')}`);
 }
 
-async function hydrateOwnerState(ownerId) {
-  const cache = getEdgeCache();
-  if (!cache) return;
+async function hydrateOwnerState(ownerId, env = null) {
   try {
-    const res = await cache.match(ownerCacheKey(ownerId));
-    if (!res || !res.ok) return;
-    const snap = await res.json();
+    let snap = await loadHotOwnerState(env, ownerId);
+    if (!snap) {
+      const cache = getEdgeCache();
+      if (!cache) return;
+      const res = await cache.match(ownerCacheKey(ownerId));
+      if (!res || !res.ok) return;
+      snap = await res.json();
+    }
     if (!snap || typeof snap !== 'object') return;
     if (Array.isArray(snap.workflows)) {
       for (const wf of snap.workflows) {
@@ -77,17 +82,19 @@ async function hydrateOwnerState(ownerId) {
   } catch { /* ignore cache hydration errors */ }
 }
 
-async function persistOwnerState(ownerId) {
+async function persistOwnerState(ownerId, env = null) {
+  const workflows = [...memWorkflows.values()].filter((w) => w.ownerId === ownerId).slice(-100);
+  const runs = memRuns.filter((r) => r.ownerId === ownerId).slice(-100);
+  const fragments = [...memFragments.values()].filter((f) => f.ownerId === ownerId).slice(-100);
+  const workingBrainId = memSessionBrain.get(ownerId) || null;
+  const snapshot = { workflows, runs, fragments, workingBrainId, savedAtMs: Date.now() };
+  await saveHotOwnerState(env, ownerId, snapshot);
   const cache = getEdgeCache();
   if (!cache) return;
   try {
-    const workflows = [...memWorkflows.values()].filter((w) => w.ownerId === ownerId).slice(-100);
-    const runs = memRuns.filter((r) => r.ownerId === ownerId).slice(-100);
-    const fragments = [...memFragments.values()].filter((f) => f.ownerId === ownerId).slice(-100);
-    const workingBrainId = memSessionBrain.get(ownerId) || null;
     await cache.put(
       ownerCacheKey(ownerId),
-      new Response(JSON.stringify({ workflows, runs, fragments, workingBrainId, savedAtMs: Date.now() }), {
+      new Response(JSON.stringify(snapshot), {
         status: 200,
         headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=2592000' },
       })
@@ -470,7 +477,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
   const op = String(operation || '').trim().toLowerCase();
   const ownerId = ctx.ownerId || 'owner_default';
   const nowMs = Date.now();
-  await hydrateOwnerState(ownerId);
+  await hydrateOwnerState(ownerId, env);
 
   if (op === 'operations.list') {
     return { ok: true, operations: WORKFLOW_OPERATIONS, architecture: 'atax-workflow-first-v1' };
@@ -540,7 +547,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
       updatedAtMs: nowMs,
     };
     memWorkflows.set(id, rec);
-    await persistOwnerState(ownerId);
+    await persistOwnerState(ownerId, env);
     return { ok: true, ...rec };
   }
 
@@ -636,7 +643,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
       finishedAtMs: nowMs,
     };
     memRuns.push(run);
-    await persistOwnerState(ownerId);
+    await persistOwnerState(ownerId, env);
     return {
       ok: true,
       runId,
@@ -656,7 +663,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
     run.status = 'cancelled';
     run.cancelledAtMs = nowMs;
     run.finishedAtMs = run.finishedAtMs || nowMs;
-    await persistOwnerState(ownerId);
+    await persistOwnerState(ownerId, env);
     return { ok: true, runId: run.runId, status: run.status, cancelledAtMs: run.cancelledAtMs, run };
   }
 
@@ -702,7 +709,7 @@ export async function handleWorkflowOperation(operation, input = {}, ctx = {}, e
 
   if (op === 'fragments.discover') {
     const fragments = mineRecurringFragments(ownerId, nowMs, input);
-    await persistOwnerState(ownerId);
+    await persistOwnerState(ownerId, env);
     return { ok: true, windowDays: Number(input.window_days ?? input.windowDays ?? 30) || 30, count: fragments.length, fragments };
   }
 
@@ -773,10 +780,10 @@ export async function handleMcpJsonRpc(request, env, originUrl, options = {}) {
     } else if (toolName === 'ataverse_workflow_nodes') {
       payload = await handleWorkflowOperation('nodes', args, { ownerId }, env);
     } else if (toolName === 'ataverse_working_brain') {
-      await hydrateOwnerState(ownerId);
+      await hydrateOwnerState(ownerId, env);
       if (args.action === 'bind' && args.working_brain_id) {
         memSessionBrain.set(ownerId, args.working_brain_id);
-        await persistOwnerState(ownerId);
+        await persistOwnerState(ownerId, env);
       }
       payload = { ok: true, ownerId, workingBrainId: memSessionBrain.get(ownerId) || null };
     } else if (toolName === 'ataverse_remote_connect') {
