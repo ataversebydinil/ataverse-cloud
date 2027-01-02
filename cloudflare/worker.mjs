@@ -5,6 +5,7 @@
 
 import { handleSpaApiRequest, listAtaverseRemotes, queueRemotePowerAction } from "./api-routes.mjs";
 import { handleMcpJsonRpc, MCP_TOOLS } from "./mcp-workflow.mjs";
+import { createDualDbRestClient, createHydraMetadataClient, isD1HotStateEnabled, saveHotKarmaReceipt } from "./d1-hot-state.mjs";
 
 const DEFAULT_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co";
 const DEFAULT_DOMAIN = "ataverse.todadjp.workers.dev";
@@ -52,6 +53,8 @@ function getConfig(env) {
     passkeySecret,
     passkeySource: env.CF_PASSKEY_SECRET ? "CF_PASSKEY_SECRET" : supabaseSecretKey ? "ATAVERSE_SUPABASE_SECRET" : "none",
     supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
+    d1HotStateConfigured: isD1HotStateEnabled(env),
+    hydraMetadataConfigured: createHydraMetadataClient(env).configured,
   };
 }
 
@@ -346,6 +349,7 @@ export default {
     }
 
     const cfg = getConfig(env);
+    const restClient = createDualDbRestClient({ cfg, env, coldSbRest: sbRest });
     const url = new URL(request.url);
     const path = url.pathname;
     const endpoints = resolveWorkerEndpoints(env, url);
@@ -369,7 +373,8 @@ export default {
           backend: {
             reachable: true,
             service: "ataverse-cloud",
-            persistence: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
+            persistence: cfg.d1HotStateConfigured && cfg.supabaseConfigured ? "dual_supabase_cold_d1_hot" : cfg.d1HotStateConfigured ? "cloudflare_d1_hot" : cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
+            hotStateTransport: cfg.d1HotStateConfigured ? "cloudflare-d1" : "memory_fallback",
             domain: endpoints.domain,
             mainUrl: endpoints.mainUrl,
             mcpDomain: endpoints.mcpDomain,
@@ -442,7 +447,17 @@ export default {
           service: "ataverse-cloud",
           ui: "ataverse-ui-react",
           backend: "blood-contracts",
-          databaseTransport: cfg.supabaseConfigured ? "supabase-data-api" : "unconfigured",
+          databaseTransport: cfg.d1HotStateConfigured && cfg.supabaseConfigured ? "dual-supabase-cold+cloudflare-d1-hot" : cfg.d1HotStateConfigured ? "cloudflare-d1" : cfg.supabaseConfigured ? "supabase-data-api" : "unconfigured",
+          hotState: {
+            provider: cfg.d1HotStateConfigured ? "cloudflare-d1" : "memory_fallback",
+            binding: cfg.d1HotStateConfigured ? (env.ATAVERSE_DB ? "ATAVERSE_DB" : "ATAX_DB") : null,
+            database: "atax-state",
+          },
+          hydraMetadata: {
+            isolated: true,
+            database: "hydra-metadata",
+            configured: cfg.hydraMetadataConfigured,
+          },
           site_id: cfg.siteId,
           domain: endpoints.domain,
           main_url: endpoints.mainUrl,
@@ -555,8 +570,8 @@ export default {
         if (request.method === "POST") {
           const mcpRes = await handleMcpJsonRpc(request, env, endpoints.mainUrl, {
             mcpUrl: endpoints.mcpUrl,
-            listAtaverseRemotes: () => listAtaverseRemotes({ cfg, sbRest }),
-            queueRemotePowerAction: (args) => queueRemotePowerAction({ cfg, sbRest, ...(args || {}) }),
+            listAtaverseRemotes: () => listAtaverseRemotes({ cfg, sbRest: restClient }),
+            queueRemotePowerAction: (args) => queueRemotePowerAction({ cfg, sbRest: restClient, ...(args || {}) }),
           });
           const headers = new Headers(mcpRes.headers);
           for (const [k, v] of Object.entries(corsHeaders())) headers.set(k, v);
@@ -784,6 +799,7 @@ export default {
           accepted_at: new Date().toISOString(),
         };
         karmaReceipts.set(receiptId, receipt);
+        await saveHotKarmaReceipt(env, receipt);
         return json(receipt, 202);
       }
 
@@ -797,7 +813,7 @@ export default {
           method: request.method,
           json,
           corsHeaders,
-          sbRest,
+          sbRest: restClient,
         });
         if (apiRes) return apiRes;
       }
