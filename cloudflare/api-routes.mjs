@@ -106,22 +106,34 @@ export function isAtaverseRemoteRecord(w) {
   return false;
 }
 
-export function isRemoteHeartbeatFresh(w, nowMs = Date.now()) {
+// Event-driven availability: no periodic polling TTL.
+// A worker is online once its isolated status service reports startup/online,
+// and remains online until it reports shutdown/offline OR fails an on-demand liveness ping.
+export function isRemoteRegisteredOnline(w) {
   if (!w || typeof w !== "object") return false;
   if (w.online === false) return false;
   const st = String(w.status || "").toLowerCase();
   const cs = String(w.connection_state || w.connectionState || "").toLowerCase();
-  if (st === "offline" || st === "disconnected" || cs === "offline" || cs === "disconnected") return false;
-  const hbRaw = w.last_heartbeat_at || w.lastHeartbeatAt || "";
-  if (!hbRaw) return false;
-  const hbMs = Date.parse(hbRaw);
-  if (Number.isNaN(hbMs)) return false;
-  return (nowMs - hbMs) >= -60_000 && (nowMs - hbMs) <= REMOTE_HEARTBEAT_TTL_MS;
+  if (st === "offline" || st === "disconnected" || st === "stopped" || cs === "offline" || cs === "disconnected") {
+    return false;
+  }
+  if (st === "online" || st === "idle" || st === "busy" || st === "degraded" || w.online === true) {
+    return true;
+  }
+  return false;
 }
 
-export function normalizeAtaverseWorker(w, nowMs = Date.now()) {
-  const online = isRemoteHeartbeatFresh(w, nowMs);
+// Backward-compatible export alias (zero-polling event-driven semantics)
+export function isRemoteHeartbeatFresh(w, _nowMs = Date.now()) {
+  return isRemoteRegisteredOnline(w);
+}
+
+export function normalizeAtaverseWorker(w, _nowMs = Date.now()) {
+  const online = isRemoteRegisteredOnline(w);
   const id = w.worker_id || w.workerId || w.id || "worker";
+  const meta = w.metadata && typeof w.metadata === "object" ? w.metadata : {};
+  const statusEndpointUrl = w.statusEndpointUrl || w.status_endpoint_url || meta.statusEndpointUrl || null;
+  const directEndpointUrl = w.directEndpointUrl || w.direct_endpoint_url || meta.directEndpointUrl || null;
   return {
     ...w,
     worker_id: id,
@@ -129,12 +141,133 @@ export function normalizeAtaverseWorker(w, nowMs = Date.now()) {
     online,
     status: online ? (w.status && w.status !== "offline" ? w.status : "online") : "offline",
     connection_state: online ? "connected" : "offline",
-    last_heartbeat_at: w.last_heartbeat_at || w.lastHeartbeatAt || null,
-    lastHeartbeatAt: w.last_heartbeat_at || w.lastHeartbeatAt || null,
+    statusMode: "event_driven_on_demand_ping",
+    statusEndpointUrl,
+    directEndpointUrl,
+    last_heartbeat_at: w.last_heartbeat_at || w.lastHeartbeatAt || w.updated_at || null,
+    lastHeartbeatAt: w.last_heartbeat_at || w.lastHeartbeatAt || w.updated_at || null,
   };
 }
 
-export async function listAtaverseRemotes({ cfg, sbRest, nowMs = Date.now() }) {
+function deriveWorkerPingUrl(worker) {
+  const meta = worker?.metadata && typeof worker.metadata === "object" ? worker.metadata : {};
+  const rawStatus = String(worker?.statusEndpointUrl || worker?.status_endpoint_url || meta.statusEndpointUrl || "").trim();
+  const rawDirect = String(worker?.directEndpointUrl || worker?.direct_endpoint_url || meta.directEndpointUrl || "").trim();
+  const candidate = rawStatus || rawDirect;
+  if (!candidate || !/^https?:\/\//i.test(candidate)) return null;
+  try {
+    const u = new URL(candidate);
+    const host = u.hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "0.0.0.0") {
+      return null;
+    }
+    if (rawStatus) {
+      return rawStatus.endsWith("/ping") || rawStatus.endsWith("/health")
+        ? rawStatus
+        : `${rawStatus.replace(/\/+$/, "")}/ping`;
+    }
+    const base = candidate.replace(/\/mcp\/?$/i, "").replace(/\/+$/, "");
+    return `${base}/ping`;
+  } catch {
+    return null;
+  }
+}
+
+export async function probeRemoteWorker(worker, { timeoutMs = 2500, fetchImpl = fetch } = {}) {
+  const pingUrl = deriveWorkerPingUrl(worker);
+  if (!pingUrl) {
+    return {
+      probed: false,
+      reachable: Boolean(worker?.online),
+      reason: "no_public_endpoint",
+      pingUrl: null,
+    };
+  }
+  const started = Date.now();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchImpl(pingUrl, {
+        method: "GET",
+        headers: { accept: "application/json", "x-ataverse-probe": "on-demand" },
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - started;
+      if (res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        return {
+          probed: true,
+          reachable: true,
+          statusCode: res.status,
+          latencyMs,
+          pingUrl,
+          workerProcessAlive: payload.workerProcessAlive ?? payload.worker_alive ?? true,
+          statusServicePid: payload.statusServicePid ?? payload.pid ?? null,
+        };
+      }
+      return { probed: true, reachable: false, statusCode: res.status, latencyMs, pingUrl, error: `HTTP ${res.status}` };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    return {
+      probed: true,
+      reachable: false,
+      latencyMs: Date.now() - started,
+      pingUrl,
+      error: String(err?.message || err || "probe_failed"),
+    };
+  }
+}
+
+export async function probeAtaverseRemotes({
+  cfg,
+  sbRest,
+  workers = null,
+  workerIds = null,
+  timeoutMs = 2500,
+  fetchImpl = fetch,
+} = {}) {
+  const list = Array.isArray(workers) ? workers : await listAtaverseRemotes({ cfg, sbRest });
+  const idFilter = Array.isArray(workerIds) && workerIds.length > 0 ? new Set(workerIds) : null;
+  const nowIso = new Date().toISOString();
+  const updated = await Promise.all(
+    list.map(async (w) => {
+      if (idFilter && !idFilter.has(w.workerId)) return w;
+      if (!w.online) return w;
+      const probe = await probeRemoteWorker(w, { timeoutMs, fetchImpl });
+      if (!probe.probed) {
+        return { ...w, probe };
+      }
+      if (!probe.reachable) {
+        const nextMeta = {
+          ...(w.metadata && typeof w.metadata === "object" ? w.metadata : {}),
+          lastProbedAt: nowIso,
+          lastProbeResult: probe,
+          lastOfflineReason: "on_demand_probe_unreachable",
+        };
+        const prevReg = directRemoteRegistry.get(w.workerId);
+        if (prevReg) {
+          prevReg.online = false;
+          prevReg.status = "offline";
+          prevReg.metadata = nextMeta;
+          directRemoteRegistry.set(w.workerId, prevReg);
+        }
+        await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(w.workerId)}`, null, {
+          method: "PATCH",
+          body: { status: "offline", updated_at: nowIso, metadata: nextMeta },
+        });
+        return normalizeAtaverseWorker({ ...w, online: false, status: "offline", metadata: nextMeta, probe });
+      }
+      const nextStatus = probe.workerProcessAlive === false ? "degraded" : "online";
+      return { ...w, status: nextStatus, online: true, lastProbedAt: nowIso, probe };
+    })
+  );
+  return updated;
+}
+
+export async function listAtaverseRemotes({ cfg, sbRest, nowMs = Date.now(), probe = false, fetchImpl = fetch }) {
   const rawWorkers = asArray(await sbRestSafe(cfg, sbRest, "atax_local_workers?limit=100", []));
   const merged = new Map();
   for (const w of rawWorkers) {
@@ -147,7 +280,11 @@ export async function listAtaverseRemotes({ cfg, sbRest, nowMs = Date.now() }) {
     const combined = normalizeAtaverseWorker({ ...existing, ...reg, worker_id: id, workerId: id }, nowMs);
     merged.set(id, combined);
   }
-  return Array.from(merged.values());
+  const workers = Array.from(merged.values());
+  if (probe) {
+    return probeAtaverseRemotes({ cfg, sbRest, workers, fetchImpl });
+  }
+  return workers;
 }
 
 const ALLOWED_POWER_ACTIONS = new Set(["shutdown", "restart", "sleep", "lock"]);
@@ -346,10 +483,31 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     });
   }
 
-  // --- Substrate: workers (ATAVERSE remotes only, heartbeat TTL enforced) ---
+  // --- Substrate: workers (event-driven status + on-demand liveness ping when UI checks availability) ---
   if (method === "GET" && path === "/api/substrate/workers") {
-    const workers = await listAtaverseRemotes({ cfg, sbRest });
-    return json({ workers, onlineCount: workers.filter((w) => w.online).length });
+    const shouldProbe = url.searchParams.get("probe") !== "0";
+    const workers = await listAtaverseRemotes({ cfg, sbRest, probe: shouldProbe });
+    return json({
+      workers,
+      onlineCount: workers.filter((w) => w.online).length,
+      statusMode: "event_driven_on_demand_ping",
+      probed: shouldProbe,
+    });
+  }
+
+  if (method === "POST" && (path === "/api/substrate/workers/ping" || path === "/api/substrate/workers/probe")) {
+    const body = await request.json().catch(() => ({}));
+    const workerIds = Array.isArray(body.workerIds || body.worker_ids)
+      ? (body.workerIds || body.worker_ids)
+      : (body.workerId || body.worker_id ? [String(body.workerId || body.worker_id)] : null);
+    const workers = await probeAtaverseRemotes({ cfg, sbRest, workerIds });
+    return json({
+      ok: true,
+      workers,
+      onlineCount: workers.filter((w) => w.online).length,
+      statusMode: "event_driven_on_demand_ping",
+      probedAt: nowIso,
+    });
   }
 
   // --- Substrate: worksockets ---
@@ -501,8 +659,9 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
   }
 
   if (method === "GET" && path === "/api/substrate/remote-compute-environments") {
-    const workers = await listAtaverseRemotes({ cfg, sbRest });
-    return json({ workers, onlineCount: workers.filter((w) => w.online).length });
+    const shouldProbe = url.searchParams.get("probe") !== "0";
+    const workers = await listAtaverseRemotes({ cfg, sbRest, probe: shouldProbe });
+    return json({ workers, onlineCount: workers.filter((w) => w.online).length, probed: shouldProbe });
   }
 
   if (method === "GET" && path === "/api/substrate/remote-worker-messages") {
