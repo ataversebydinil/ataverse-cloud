@@ -804,7 +804,7 @@ export default {
       }
 
       // Delegate SPA API routes and /v1/remote/direct-connect* to modular handler
-      if (path.startsWith("/api/") || path.startsWith("/v1/remote/direct-connect") || path === "/v1/remote/register") {
+      if (path.startsWith("/api/") || path.startsWith("/v1/remote/")) {
         const apiRes = await handleSpaApiRequest({
           request,
           cfg,
