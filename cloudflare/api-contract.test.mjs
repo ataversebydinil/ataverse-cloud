@@ -322,9 +322,9 @@ test("Worker honors ATAVERSE_DOMAIN, ATAVERSE_MAIN_URL, ATAVERSE_MCP_DOMAIN, and
 });
 
 
-test("Remotes list excludes ATAX-only workers and marks stale Ataverse remotes offline", async () => {
+test("Remotes list excludes ATAX-only workers and uses event-driven status (no heartbeat polling TTL)", async () => {
   const nowIso = new Date().toISOString();
-  const staleIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const olderStartupIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   const sbRest = async (_cfg, path) => {
     if (path.startsWith("atax_local_workers")) {
       return [
@@ -338,22 +338,22 @@ test("Remotes list excludes ATAX-only workers and marks stale Ataverse remotes o
           metadata: { protocolVersions: ["atax-workflow-execution-v1"] },
         },
         {
-          worker_id: "ataverse-stale-mac",
-          hostname: "Mac mini (stale)",
+          worker_id: "ataverse-shutdown-mac",
+          hostname: "Mac mini (shutdown)",
           platform: "macos",
-          status: "online",
-          last_heartbeat_at: staleIso,
+          status: "offline",
+          last_heartbeat_at: olderStartupIso,
           capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1"],
-          metadata: { product: "ataverse" },
+          metadata: { product: "ataverse", lastLifecycleEvent: "shutdown" },
         },
         {
           worker_id: "ataverse-live-mac",
-          hostname: "Mac mini (live)",
+          hostname: "Mac mini (live, zero polling)",
           platform: "macos",
           status: "online",
-          last_heartbeat_at: nowIso,
+          last_heartbeat_at: olderStartupIso,
           capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1"],
-          metadata: { product: "ataverse" },
+          metadata: { product: "ataverse", lastLifecycleEvent: "startup" },
         },
       ];
     }
@@ -363,12 +363,14 @@ test("Remotes list excludes ATAX-only workers and marks stale Ataverse remotes o
   const data = await callRoute("/api/substrate/workers", { sbRest });
   assert.equal(data.workers.length, 2);
   assert.equal(data.onlineCount, 1);
+  assert.equal(data.statusMode, "event_driven_on_demand_ping");
   assert.equal(data.workers.some((w) => w.workerId === "A33f-legacy-api22"), false);
-  const stale = data.workers.find((w) => w.workerId === "ataverse-stale-mac");
+  const off = data.workers.find((w) => w.workerId === "ataverse-shutdown-mac");
   const live = data.workers.find((w) => w.workerId === "ataverse-live-mac");
-  assert.equal(stale.online, false);
-  assert.equal(stale.status, "offline");
+  assert.equal(off.online, false);
+  assert.equal(off.status, "offline");
   assert.equal(live.online, true);
+  assert.equal(live.status, "online");
 });
 
 test("Pending Mac mini remote approval surfaces in enroll/pending and agora/approvals and can be approved", async () => {
