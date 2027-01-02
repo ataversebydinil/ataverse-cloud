@@ -315,29 +315,111 @@ async function updateApprovalStatus(cfg, requestId, patch) {
   return updated;
 }
 
-async function findApprovedRecord(cfg, { googleSub = "", email = "" }) {
-  if (cfg.supabaseConfigured) {
-    if (googleSub) {
-      const bySub = await sbRest(
-        cfg,
-        `${APPROVALS_TABLE}?google_sub=eq.${encodeURIComponent(googleSub)}&status=eq.approved&order=updated_at.desc&limit=1`
-      );
-      if (Array.isArray(bySub) && bySub.length > 0) return bySub[0];
-    }
-    if (email) {
-      const byEmail = await sbRest(
-        cfg,
-        `${APPROVALS_TABLE}?email=eq.${encodeURIComponent(email)}&status=eq.approved&order=updated_at.desc&limit=1`
-      );
-      if (Array.isArray(byEmail) && byEmail.length > 0) return byEmail[0];
-    }
-    return null;
+function normalizeEmail(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
+
+function normalizeWorkerIdKey(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
+
+function extractCanonicalWorkerId(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  return String(
+    obj.worker_id ||
+      obj.workerId ||
+      obj.remote_id ||
+      obj.remoteId ||
+      obj.device_id ||
+      obj.deviceId ||
+      obj.device_label ||
+      ""
+  ).trim();
+}
+
+function parseApprovalMeta(decisionNote) {
+  const raw = typeof decisionNote === "string" ? decisionNote.trim() : "";
+  if (!raw || !raw.startsWith("{")) return { note: raw };
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : { note: raw };
+  } catch {
+    return { note: raw };
   }
-  for (const r of memoryApprovals.values()) {
-    if (r.status !== "approved") continue;
-    if ((googleSub && r.google_sub === googleSub) || (email && r.email === email)) {
-      return r;
-    }
+}
+
+function encodeApprovalMeta(meta) {
+  const clean = {};
+  if (meta.worker_id) clean.worker_id = String(meta.worker_id).trim();
+  if (meta.remote_id) clean.remote_id = String(meta.remote_id).trim();
+  if (meta.grant_id) clean.grant_id = String(meta.grant_id).trim();
+  if (Number.isFinite(Number(meta.expires_at_ms)) && Number(meta.expires_at_ms) > 0) {
+    clean.expires_at_ms = Number(meta.expires_at_ms);
+  }
+  if (meta.note) clean.note = String(meta.note);
+  return JSON.stringify(clean);
+}
+
+function hydrateApprovalRecord(record) {
+  if (!record || typeof record !== "object") return record;
+  const meta = parseApprovalMeta(record.decision_note);
+  const workerId = String(
+    record.worker_id || record.remote_id || meta.worker_id || meta.remote_id || record.device_label || ""
+  ).trim();
+  const grantId = record.grant_id || meta.grant_id || null;
+  const expiresAtMs =
+    Number.isFinite(Number(record.expires_at_ms)) && Number(record.expires_at_ms) > 0
+      ? Number(record.expires_at_ms)
+      : Number.isFinite(Number(meta.expires_at_ms)) && Number(meta.expires_at_ms) > 0
+        ? Number(meta.expires_at_ms)
+        : null;
+  return {
+    ...record,
+    worker_id: workerId,
+    remote_id: workerId,
+    grant_id: grantId,
+    expires_at_ms: expiresAtMs,
+  };
+}
+
+function approvalMatchesIdentity(record, { requestId = "", googleSub = "", email = "", workerId = "" }) {
+  const r = hydrateApprovalRecord(record);
+  if (!r) return false;
+  const reqId = String(requestId || "").trim();
+  const sub = String(googleSub || "").trim().toLowerCase();
+  const normEmail = normalizeEmail(email);
+  const normWorker = normalizeWorkerIdKey(workerId);
+
+  if (reqId && String(r.request_id || "").trim() === reqId) return true;
+
+  const rSub = String(r.google_sub || "").trim().toLowerCase();
+  const rEmail = normalizeEmail(r.email);
+  const rWorker = normalizeWorkerIdKey(r.worker_id || r.remote_id || r.device_label);
+
+  const identityMatch =
+    (sub && (rSub === sub || rEmail === sub)) ||
+    (normEmail && (rEmail === normEmail || rSub === normEmail));
+
+  if (normWorker) {
+    if (identityMatch) return rWorker === normWorker;
+    return !sub && !normEmail && rWorker === normWorker;
+  }
+  return Boolean(identityMatch);
+}
+
+async function findApprovedRecord(cfg, { googleSub = "", email = "", workerId = "" }) {
+  const all = await listApprovalRecords(cfg, "approved");
+  const normWorker = normalizeWorkerIdKey(workerId);
+  const matches = all.map(hydrateApprovalRecord).filter((r) =>
+    approvalMatchesIdentity(r, { googleSub, email, workerId: normWorker })
+  );
+  if (matches.length > 0) return matches[0];
+  // Backward-compatibility: if caller provided a workerId but legacy approved row had only device_label
+  if (normWorker) {
+    const legacy = all.map(hydrateApprovalRecord).filter((r) =>
+      approvalMatchesIdentity(r, { googleSub, email })
+    );
+    if (legacy.length > 0) return legacy[0];
   }
   return null;
 }
@@ -438,6 +520,11 @@ export default {
           200,
           { "set-cookie": buildSessionCookie("", 0) }
         );
+      }
+
+      // Lightweight ping endpoint for event_driven_on_demand_ping probes
+      if (request.method === "GET" && path === "/ping") {
+        return json({ ok: true, service: "ataverse-cloud", status: "ok", timestamp: new Date().toISOString() });
       }
 
       // Health & contract status
@@ -605,8 +692,8 @@ export default {
         const token = extractBearerToken(request);
         const user = await verifySupabaseUser(token, cfg);
 
-        const googleSub = (user && user.google_sub) || body.google_sub || "";
-        const email = (user && user.email) || body.email || "";
+        const googleSub = String((user && user.google_sub) || body.google_sub || "").trim();
+        const email = normalizeEmail((user && user.email) || body.email || "");
         if (!googleSub && !email) {
           return json(
             {
@@ -617,40 +704,70 @@ export default {
           );
         }
 
+        const workerId = extractCanonicalWorkerId(body) || "ataverse-remote";
+        const existingPending = (await listApprovalRecords(cfg, "pending"))
+          .map(hydrateApprovalRecord)
+          .find((r) => approvalMatchesIdentity(r, { googleSub, email, workerId }));
+        if (existingPending) {
+          return json(
+            {
+              ok: true,
+              deduplicated: true,
+              storage: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
+              worker_id: existingPending.worker_id,
+              remote_id: existingPending.remote_id,
+              request: existingPending,
+            },
+            200
+          );
+        }
+
         const requestId = body.request_id || `req_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
         const now = new Date().toISOString();
+        const metaNote = encodeApprovalMeta({
+          worker_id: workerId,
+          remote_id: workerId,
+          note: typeof body.decision_note === "string" ? body.decision_note : "",
+        });
         const record = {
           request_id: requestId,
           google_sub: googleSub || email,
-          email: email || googleSub,
+          email: email || googleSub.toLowerCase(),
           display_name: (user && user.display_name) || body.display_name || "",
-          device_label: body.device_label || "ataverse-remote",
+          device_label: body.device_label || workerId,
           platform: body.platform || "web",
           requested_scopes: Array.isArray(body.requested_scopes) ? body.requested_scopes : ["mcp:read", "mcp:execute"],
           approved_scopes: [],
           status: "pending",
+          decision_note: metaNote,
           created_at: now,
           updated_at: now,
         };
-        const saved = await upsertApprovalRecord(cfg, record);
+        const saved = hydrateApprovalRecord(await upsertApprovalRecord(cfg, record));
         return json({
           ok: true,
           storage: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
+          worker_id: saved.worker_id,
+          remote_id: saved.remote_id,
           request: saved,
         }, 201);
       }
 
-      // Poll remote approval status by request_id, google_sub, or email
+      // Poll remote approval status by request_id, google_sub, email, or worker_id/remote_id
       if (request.method === "GET" && path === "/v1/remote/auth/status") {
         const requestId = url.searchParams.get("request_id") || "";
         const googleSub = url.searchParams.get("google_sub") || "";
         const email = url.searchParams.get("email") || "";
-        const requests = await listApprovalRecords(cfg, "");
-        const match = requests.find(
-          (r) =>
-            (requestId && r.request_id === requestId) ||
-            (googleSub && r.google_sub === googleSub) ||
-            (email && r.email === email)
+        const workerId =
+          url.searchParams.get("worker_id") ||
+          url.searchParams.get("workerId") ||
+          url.searchParams.get("remote_id") ||
+          url.searchParams.get("remoteId") ||
+          url.searchParams.get("device_label") ||
+          "";
+        const requests = (await listApprovalRecords(cfg, "")).map(hydrateApprovalRecord);
+        const match = requests.find((r) =>
+          approvalMatchesIdentity(r, { requestId, googleSub, email, workerId })
         );
         if (!match) {
           return json({ ok: true, found: false, status: "not_found", approved: false });
@@ -659,6 +776,10 @@ export default {
           ok: true,
           found: true,
           request_id: match.request_id,
+          worker_id: match.worker_id,
+          remote_id: match.remote_id,
+          grant_id: match.grant_id,
+          expires_at_ms: match.expires_at_ms,
           status: match.status,
           approved: match.status === "approved",
           approved_scopes: match.approved_scopes || [],
@@ -669,7 +790,7 @@ export default {
       // List approval requests
       if (request.method === "GET" && path === "/v1/remote/auth/requests") {
         const statusFilter = url.searchParams.get("status") || "";
-        const requests = await listApprovalRecords(cfg, statusFilter);
+        const requests = (await listApprovalRecords(cfg, statusFilter)).map(hydrateApprovalRecord);
         return json({
           ok: true,
           storage: cfg.supabaseConfigured ? "supabase_postgrest" : "memory_fallback",
@@ -686,9 +807,35 @@ export default {
         const requestId = body.request_id || "";
         if (!requestId) return json({ error: "request_id is required" }, 400);
 
+        const existingList = (await listApprovalRecords(cfg, "")).map(hydrateApprovalRecord);
+        const existing = existingList.find((r) => r.request_id === requestId) || null;
+        const existingMeta = existing ? parseApprovalMeta(existing.decision_note) : {};
+        const canonicalWorkerId =
+          extractCanonicalWorkerId(body) ||
+          (existing && (existing.worker_id || existing.device_label)) ||
+          "";
+
         const token = extractBearerToken(request);
         const approver = await verifySupabaseUser(token, cfg);
         const status = path.endsWith("/approve") ? "approved" : path.endsWith("/deny") ? "denied" : "revoked";
+        const grantId =
+          status === "approved"
+            ? body.grant_id || existingMeta.grant_id || `grant_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
+            : null;
+        const defaultExpiryMs = Date.now() + 30 * 24 * 60 * 60 * 1000;
+        const expiresAtMs =
+          status === "approved"
+            ? Number.isFinite(Number(body.expires_at_ms)) && Number(body.expires_at_ms) > 0
+              ? Number(body.expires_at_ms)
+              : defaultExpiryMs
+            : null;
+        const decisionNote = encodeApprovalMeta({
+          worker_id: canonicalWorkerId,
+          remote_id: canonicalWorkerId,
+          grant_id: grantId,
+          expires_at_ms: expiresAtMs,
+          note: typeof body.decision_note === "string" ? body.decision_note : existingMeta.note || "",
+        });
         const patch = {
           status,
           approved_scopes:
@@ -698,14 +845,19 @@ export default {
                 : ["mcp:read", "mcp:execute", "mcp:direct", "agora:participant", "device:control"]
               : [],
           decided_by: (approver && approver.email) || body.decided_by || "ataverse-owner",
-          decision_note: body.decision_note || "",
+          decision_note: decisionNote,
         };
 
-        const updated = await updateApprovalStatus(cfg, requestId, patch);
-        if (!updated) return json({ error: "Approval request not found" }, 404);
+        const rawUpdated = await updateApprovalStatus(cfg, requestId, patch);
+        if (!rawUpdated) return json({ error: "Approval request not found" }, 404);
+        const updated = hydrateApprovalRecord(rawUpdated);
         const cloudMcpUnlocked = status === "approved" && Boolean(updated.email);
         return json({
           ok: true,
+          worker_id: updated.worker_id,
+          remote_id: updated.remote_id,
+          grant_id: updated.grant_id,
+          expires_at_ms: updated.expires_at_ms,
           request: updated,
           allowed_email: cloudMcpUnlocked ? updated.email : null,
           cloud_mcp_access_enabled: cloudMcpUnlocked,
@@ -743,18 +895,31 @@ export default {
         });
       }
 
-      // Authorize an incoming remote or external AI agent (ChatGPT/Gemini) MCP request by email/google_sub
+      // Authorize an incoming remote or external AI agent (ChatGPT/Gemini) MCP request by email/google_sub/worker_id
       if (request.method === "GET" && path === "/v1/mcp/authorize") {
         const token = extractBearerToken(request);
         const user = await verifySupabaseUser(token, cfg);
-        const googleSub = (user && user.google_sub) || url.searchParams.get("google_sub") || "";
-        const email = (user && user.email) || url.searchParams.get("email") || "";
+        const googleSub = String((user && user.google_sub) || url.searchParams.get("google_sub") || "").trim();
+        const email = normalizeEmail((user && user.email) || url.searchParams.get("email") || "");
+        const workerId =
+          url.searchParams.get("worker_id") ||
+          url.searchParams.get("workerId") ||
+          url.searchParams.get("remote_id") ||
+          url.searchParams.get("remoteId") ||
+          "";
+        const grantId = String(url.searchParams.get("grant_id") || "").trim();
         if (!googleSub && !email) {
           return json({ authorized: false, reason: "missing_identity" }, 401);
         }
-        const approved = await findApprovedRecord(cfg, { googleSub, email });
+        const approved = await findApprovedRecord(cfg, { googleSub, email, workerId });
         if (!approved) {
           return json({ authorized: false, reason: "not_approved", contract: cfg.authContract }, 403);
+        }
+        if (approved.expires_at_ms && Date.now() > Number(approved.expires_at_ms)) {
+          return json({ authorized: false, reason: "grant_expired", contract: cfg.authContract }, 401);
+        }
+        if (grantId && approved.grant_id && approved.grant_id !== grantId) {
+          return json({ authorized: false, reason: "grant_mismatch", contract: cfg.authContract }, 401);
         }
         return json({
           authorized: true,
@@ -766,6 +931,10 @@ export default {
           agora_role: "remote_participant",
           google_sub: approved.google_sub,
           email: approved.email,
+          worker_id: approved.worker_id,
+          remote_id: approved.remote_id,
+          grant_id: approved.grant_id,
+          expires_at_ms: approved.expires_at_ms,
           scopes: approved.approved_scopes,
           contract: cfg.authContract,
         });
