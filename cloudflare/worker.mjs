@@ -3,7 +3,7 @@
 // alongside pure-Blood backend contracts (google_remote_approval.blood,
 // cloudflare_karma_gateway.blood, cloud_router.blood) wired to Supabase Auth + PostgREST.
 
-import { handleSpaApiRequest, listAtaverseRemotes } from "./api-routes.mjs";
+import { handleSpaApiRequest, listAtaverseRemotes, queueRemotePowerAction } from "./api-routes.mjs";
 import { handleMcpJsonRpc, MCP_TOOLS } from "./mcp-workflow.mjs";
 
 const DEFAULT_SUPABASE_URL = "https://vcaerawuwffziufvpbvw.supabase.co";
@@ -556,6 +556,7 @@ export default {
           const mcpRes = await handleMcpJsonRpc(request, env, endpoints.mainUrl, {
             mcpUrl: endpoints.mcpUrl,
             listAtaverseRemotes: () => listAtaverseRemotes({ cfg, sbRest }),
+            queueRemotePowerAction: (args) => queueRemotePowerAction({ cfg, sbRest, ...(args || {}) }),
           });
           const headers = new Headers(mcpRes.headers);
           for (const [k, v] of Object.entries(corsHeaders())) headers.set(k, v);

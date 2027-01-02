@@ -109,7 +109,7 @@ export const CAPABILITY_NODES = [
   { nodeKind: 'ferna.compute', category: 'ferna', operations: ['run_job', 'klev_decompose', 'karma_dispatch'], inputs: ['in'], outputs: ['out'] },
   { nodeKind: 'terra.deploy', category: 'terra', operations: ['deploy', 'inspect_status'], inputs: ['in'], outputs: ['out'] },
   { nodeKind: 'agora.message', category: 'agora', operations: ['send_email', 'post_chat', 'request_approval'], inputs: ['in'], outputs: ['out'] },
-  { nodeKind: 'remote.device', category: 'remote', operations: ['local_execute', 'os_automation', 'direct_mcp_session'], inputs: ['in'], outputs: ['out'] },
+  { nodeKind: 'remote.device', category: 'remote', operations: ['local_execute', 'os_automation', 'direct_mcp_session', 'shutdown', 'restart', 'sleep', 'lock'], inputs: ['in'], outputs: ['out'] },
 ];
 
 export const MCP_TOOLS = [
@@ -155,6 +155,21 @@ export const MCP_TOOLS = [
       properties: {
         device_id: { type: 'string' },
         platform: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'ataverse_remote_power',
+    description: 'Queue a remote power action (shutdown, restart, sleep, lock) for one or more connected Ataverse Remote machines, or all online remotes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['shutdown', 'restart', 'sleep', 'lock'], description: 'Power action to execute on the remote machine(s).' },
+        worker_id: { type: 'string', description: 'Target Ataverse Remote worker/device ID.' },
+        worker_ids: { type: 'array', items: { type: 'string' }, description: 'Multiple target Ataverse Remote worker/device IDs.' },
+        all_online: { type: 'boolean', description: 'If true, target all currently online Ataverse Remote machines.' },
+        delay_seconds: { type: 'number', description: 'Optional delay in seconds before executing the power action (0-3600).' },
+        reason: { type: 'string', description: 'Optional human-readable reason for the power action.' },
       },
     },
   },
@@ -778,6 +793,20 @@ export async function handleMcpJsonRpc(request, env, originUrl, options = {}) {
         onlineCount: onlineRemotes.length,
         remotes,
       };
+    } else if (toolName === 'ataverse_remote_power') {
+      if (typeof options.queueRemotePowerAction !== 'function') {
+        payload = { ok: false, error: 'Remote power control is not configured on this gateway' };
+      } else {
+        payload = await options.queueRemotePowerAction({
+          workerId: args.worker_id || args.workerId || args.device_id || '',
+          workerIds: args.worker_ids || args.workerIds || [],
+          allOnline: Boolean(args.all_online || args.allOnline),
+          action: args.action || 'shutdown',
+          delaySeconds: args.delay_seconds ?? args.delaySeconds ?? 0,
+          reason: args.reason || '',
+          requestedBy: ownerId || 'ataverse-mcp',
+        });
+      }
     } else {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown MCP tool: ${toolName}` } }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
