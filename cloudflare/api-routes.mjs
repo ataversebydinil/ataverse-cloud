@@ -329,6 +329,34 @@ export async function queueRemotePowerAction({
   const delay = Math.max(0, Math.min(3600, Number(delaySeconds) || 0));
   const queued = [];
   for (const target of targets) {
+    // On-demand liveness ping + direct push delivery (no polling required)
+    let deliveredDirectly = false;
+    let deliveryError = null;
+    const probe = await probeRemoteWorker(target);
+    if (probe.probed && !probe.reachable) {
+      await probeAtaverseRemotes({ cfg, sbRest, workers: remotes, workerIds: [target.workerId] });
+      target.online = false;
+    } else if (probe.probed && probe.reachable && probe.pingUrl) {
+      const pushUrl = probe.pingUrl.replace(/\/(ping|health)$/i, "/api/remote/power");
+      try {
+        const pushCtrl = new AbortController();
+        const pushTimer = setTimeout(() => pushCtrl.abort(), 2500);
+        try {
+          const pushRes = await fetch(pushUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action: act, delaySeconds: delay, reason: String(reason || ""), requestedBy }),
+            signal: pushCtrl.signal,
+          });
+          deliveredDirectly = pushRes.ok;
+          if (!pushRes.ok) deliveryError = `HTTP ${pushRes.status}`;
+        } finally {
+          clearTimeout(pushTimer);
+        }
+      } catch (e) {
+        deliveryError = String(e?.message || e);
+      }
+    }
     const tid = target.workerId;
     const cmd = {
       id: `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -361,10 +389,15 @@ export async function queueRemotePowerAction({
         body: { updated_at: nowIso, metadata: nextMeta },
       });
     }
+    if (deliveredDirectly) {
+      cmd.status = "delivered";
+    }
     queued.push({
       ...cmd,
       platform: target.platform || null,
       workerOnline: Boolean(target.online),
+      deliveredDirectly,
+      ...(deliveryError ? { deliveryError } : {}),
     });
   }
   return { ok: true, action: act, count: queued.length, queued };
@@ -1208,7 +1241,90 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     return json({ ok: true, path, items: [], data: {} });
   }
 
-  // --- Direct MCP-Client <-> ATAVERSE Remote Registration, Heartbeat & Power Commands ---
+  // --- Event-Driven ATAVERSE Remote Lifecycle (startup once, shutdown once, isolated status process) ---
+  if (
+    method === "POST" &&
+    (path === "/api/remote/unregister" || path === "/v1/remote/unregister" || path === "/api/remote/status" || path === "/v1/remote/status")
+  ) {
+    const body = await request.json().catch(() => ({}));
+    const workerId = String(body.workerId || body.worker_id || body.deviceId || "").trim();
+    if (!workerId) {
+      return json({ ok: false, error: "workerId is required" }, 400);
+    }
+    const event = String(body.event || (path.endsWith("/unregister") ? "shutdown" : "status_change")).trim().toLowerCase();
+    const nextStatus = String(body.status || (event === "shutdown" || path.endsWith("/unregister") ? "offline" : "online")).trim().toLowerCase();
+    const isOnline = nextStatus !== "offline" && nextStatus !== "disconnected" && nextStatus !== "stopped";
+    const existingRows = asArray(
+      await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}&limit=1`, [])
+    );
+    const existingRow = existingRows[0] || null;
+    const prevReg = directRemoteRegistry.get(workerId) || null;
+    const nextMeta = {
+      ...(existingRow?.metadata && typeof existingRow.metadata === "object" ? existingRow.metadata : {}),
+      ...(prevReg?.metadata && typeof prevReg.metadata === "object" ? prevReg.metadata : {}),
+      ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}),
+      product: "ataverse",
+      lastLifecycleEvent: event,
+      lastLifecycleEventAt: nowIso,
+      statusServicePid: body.statusServicePid ?? existingRow?.metadata?.statusServicePid ?? null,
+      workerPid: body.workerPid ?? existingRow?.metadata?.workerPid ?? null,
+      workerProcessAlive: body.workerProcessAlive ?? isOnline,
+      ...(body.reason ? { lastStatusReason: String(body.reason) } : {}),
+    };
+    if (prevReg) {
+      prevReg.online = isOnline;
+      prevReg.status = nextStatus;
+      prevReg.metadata = nextMeta;
+      directRemoteRegistry.set(workerId, prevReg);
+    } else if (existingRow) {
+      directRemoteRegistry.set(workerId, {
+        ...existingRow,
+        workerId,
+        online: isOnline,
+        status: nextStatus,
+        metadata: nextMeta,
+      });
+    }
+    const patchBody = {
+      status: nextStatus,
+      updated_at: nowIso,
+      ...(isOnline ? { last_heartbeat_at: nowIso } : {}),
+      metadata: nextMeta,
+    };
+    let persisted = false;
+    if (existingRow) {
+      const patched = await sbRestSafe(cfg, sbRest, `atax_local_workers?worker_id=eq.${encodeURIComponent(workerId)}`, null, {
+        method: "PATCH",
+        prefer: "return=representation",
+        body: patchBody,
+      });
+      persisted = Array.isArray(patched) && patched.length > 0;
+    } else {
+      const inserted = await sbRestSafe(cfg, sbRest, "atax_local_workers", null, {
+        method: "POST",
+        prefer: "return=representation",
+        body: {
+          worker_id: workerId,
+          platform: String(body.platform || "linux").toLowerCase(),
+          hostname: body.hostname || workerId,
+          capabilities: ["ataverse-remote", "ataverse.remote.direct-mcp.v1", "power:shutdown"],
+          ...patchBody,
+        },
+      });
+      persisted = Array.isArray(inserted) && inserted.length > 0;
+    }
+    return json({
+      ok: true,
+      workerId,
+      event,
+      status: nextStatus,
+      online: isOnline,
+      persisted,
+      statusMode: "event_driven_on_demand_ping",
+      updatedAt: nowIso,
+    });
+  }
+
   if (
     method === "POST" &&
     (path === "/api/remote/register" || path === "/v1/remote/register" || path === "/api/local-workers/heartbeat")
@@ -1226,6 +1342,13 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       typeof (body.directWsUrl || body.direct_ws_url) === "string"
         ? String(body.directWsUrl || body.direct_ws_url).trim()
         : null;
+    const statusEndpointUrl =
+      typeof (body.statusEndpointUrl || body.status_endpoint_url) === "string"
+        ? String(body.statusEndpointUrl || body.status_endpoint_url).trim()
+        : null;
+    const lifecycleEvent = String(body.event || "startup").trim().toLowerCase();
+    const requestedStatus = String(body.status || (lifecycleEvent === "shutdown" ? "offline" : "online")).trim().toLowerCase();
+    const isOnline = requestedStatus !== "offline" && requestedStatus !== "disconnected" && requestedStatus !== "stopped";
 
     // Preserve any queued pendingCommands already stored on this worker
     const existingRows = asArray(
@@ -1256,7 +1379,9 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
         powerControl: true,
         karmaLanguages: ["blood", "javascript", "python", "shell"],
       },
-      online: true,
+      statusEndpointUrl,
+      status: requestedStatus,
+      online: isOnline,
       lastHeartbeatAt: nowIso,
     };
     entry.metadata = {
@@ -1268,13 +1393,20 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
       appVersion: entry.appVersion,
       directEndpointUrl,
       directWsUrl,
+      statusEndpointUrl,
+      statusMode: "event_driven_on_demand_ping",
+      lastLifecycleEvent: lifecycleEvent,
+      lastLifecycleEventAt: nowIso,
+      statusServicePid: body.statusServicePid ?? null,
+      workerPid: body.workerPid ?? null,
+      workerProcessAlive: body.workerProcessAlive ?? isOnline,
       protocolVersions: ["ataverse.remote.direct-mcp.v1"],
       pendingCommands: existingCommands,
     };
     directRemoteRegistry.set(workerId, entry);
 
     const corePatch = {
-      status: "online",
+      status: requestedStatus,
       last_heartbeat_at: nowIso,
       updated_at: nowIso,
       platform: entry.platform,
@@ -1457,6 +1589,14 @@ export async function handleSpaApiRequest({ request, cfg, url, path, method, jso
     }
     if (!target.online) {
       return json({ ok: false, error: `Remote worker ${target.workerId} is offline`, worker: target }, 503);
+    }
+    const liveProbe = await probeRemoteWorker(target);
+    if (liveProbe.probed && !liveProbe.reachable) {
+      await probeAtaverseRemotes({ cfg, sbRest, workers: ataverseWorkers, workerIds: [target.workerId] });
+      return json(
+        { ok: false, error: `Remote worker ${target.workerId} failed on-demand liveness ping`, probe: liveProbe, worker: { ...target, online: false, status: "offline" } },
+        503
+      );
     }
     const ttlSeconds = Math.min(Math.max(Number(body.ttlSeconds || 900) || 900, 30), 3600);
     const issuedAtMs = Date.now();
